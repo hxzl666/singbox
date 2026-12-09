@@ -475,8 +475,15 @@ download_cloudflared_core() {
 
 download_psiphon_core() {
     local arch=$(detect_arch)
+    # 自建 release 资产命名: linux-amd64 / linux-arm64 / linux-armv7
     local psi_arch="$arch"
-    [[ "$arch" == "armv7" ]] && psi_arch="arm"
+    # Psiphon-Labs 官方资产命名: linux-arm (armv7)
+    local psi_arch_upstream="$arch"
+    [[ "$arch" == "armv7" ]] && psi_arch_upstream="arm"
+    local psi_owner="hxzl666"
+    local psi_tag="v1.0.1"
+    local psi_asset="psiphon-tunnel-core-linux-${psi_arch}.tar.gz"
+    local psi_url="https://github.com/${psi_owner}/psiphon-tunnel-core/releases/download/${psi_tag}/${psi_asset}"
     mkdir -p "$WORKDIR"
     ensure_alpine_compatibility
     if [[ -x "$WORKDIR/psiphon-tunnel-core" ]] && "$WORKDIR/psiphon-tunnel-core" --version >/dev/null 2>&1; then
@@ -486,10 +493,11 @@ download_psiphon_core() {
 
     yellow "[*] 正在下载 Psiphon 赛风核心 (Linux-${psi_arch})..."
     local psi_urls=(
-        "https://github.com/hxzlplp7/psiphon-tunnel-core/releases/download/v1.0.0/psiphon-tunnel-core-linux-${psi_arch}.tar.gz"
-        "https://ghproxy.net/https://github.com/hxzlplp7/psiphon-tunnel-core/releases/download/v1.0.0/psiphon-tunnel-core-linux-${psi_arch}.tar.gz"
-        "https://github.com/Psiphon-Labs/psiphon-tunnel-core/releases/download/v2.0.28/psiphon-tunnel-core-linux-${psi_arch}"
-        "https://ghproxy.net/https://github.com/Psiphon-Labs/psiphon-tunnel-core/releases/download/v2.0.28/psiphon-tunnel-core-linux-${psi_arch}"
+        "$psi_url"
+        "https://ghproxy.net/${psi_url}"
+        "https://gh-proxy.com/${psi_url}"
+        "https://github.com/Psiphon-Labs/psiphon-tunnel-core/releases/download/v2.0.28/psiphon-tunnel-core-linux-${psi_arch_upstream}"
+        "https://ghproxy.net/https://github.com/Psiphon-Labs/psiphon-tunnel-core/releases/download/v2.0.28/psiphon-tunnel-core-linux-${psi_arch_upstream}"
     )
 
     local tmp_psi="/tmp/psi_download_tmp"

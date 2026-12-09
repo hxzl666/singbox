@@ -1645,9 +1645,9 @@ ask_warp_outbound() {
 
 # ==================== Psiphon 出站配置 ====================
 # Psiphon ConsoleClient 下载配置
-PSI_REPO_OWNER="hxzlplp7"
+PSI_REPO_OWNER="hxzl666"
 PSI_REPO_NAME="psiphon-tunnel-core"
-PSI_TAG_DEFAULT="v1.0.0"
+PSI_TAG_DEFAULT="v1.0.1"
 
 # 初始化 Psiphon 状态文件 (升级覆盖时自动补齐)
 init_psiphon_state_files() {
