@@ -2546,10 +2546,121 @@ sync_all_secondary_nodes() {
 }
 
 # ==================== 主节点多协议配置与出站应用 ====================
+# ================= 大陆域名/IP 屏蔽 (防上报) =================
+block_cn_mode() {
+    local m
+    m=$(cat "$WORKDIR/block_cn.txt" 2>/dev/null || echo "off")
+    case "$m" in domain|domain_ip) echo "$m" ;; *) echo "off" ;; esac
+}
+
+# 下载 geosite-cn / geoip-cn 二进制规则集 (多镜像回退,已有文件下载失败时继续用旧文件)
+download_cn_rulesets() {
+    local dir="$WORKDIR/rule_sets" name repo file prefix url tmp size ok
+    mkdir -p "$dir" || return 1
+    for item in "geosite-cn:SagerNet/sing-geosite" "geoip-cn:SagerNet/sing-geoip"; do
+        name="${item%%:*}"
+        repo="${item#*:}"
+        file="$name.srs"
+        ok=0
+        for prefix in "https://ghfast.top/" "https://gh-proxy.com/" ""; do
+            url="${prefix}https://raw.githubusercontent.com/${repo}/rule-set/${file}"
+            tmp="$dir/.${name}.tmp"
+            rm -f "$tmp"
+            if curl -fsSL --connect-timeout 10 --max-time 180 "$url" -o "$tmp" 2>/dev/null; then
+                size=$(stat -c%s "$tmp" 2>/dev/null || echo 0)
+                # .srs 二进制魔数 SRS + 至少 10KB,防镜像返回 HTML 错误页
+                if [[ "$size" -gt 10240 ]] && [[ "$(head -c3 "$tmp" 2>/dev/null)" == "SRS" ]]; then
+                    mv -f "$tmp" "$dir/$file"
+                    ok=1
+                    break
+                fi
+            fi
+            rm -f "$tmp"
+        done
+        if [[ $ok -ne 1 ]]; then
+            if [[ -s "$dir/$file" ]]; then
+                yellow "[!] $name 规则集刷新失败，继续使用本地旧文件"
+            else
+                red "[✗] 规则集 $name 下载失败（所有镜像均不可用）"
+                return 1
+            fi
+        fi
+    done
+    return 0
+}
+
+configure_block_mainland() {
+    while true; do
+        clear
+        local cur c prev
+        cur=$(block_cn_mode)
+        echo "============================================================"
+        yellow "  大陆域名/IP 屏蔽（防上报 / 防泄漏）"
+        echo "------------------------------------------------------------"
+        case "$cur" in
+            domain)    green "  当前状态: 已开启 —— 仅屏蔽大陆域名" ;;
+            domain_ip) green "  当前状态: 已开启 —— 屏蔽大陆域名 + IP" ;;
+            *)         blue  "  当前状态: 未开启" ;;
+        esac
+        echo "------------------------------------------------------------"
+        yellow "  1. 开启: 屏蔽大陆域名 + IP（推荐）"
+        yellow "  2. 开启: 仅屏蔽大陆域名"
+        red    "  3. 关闭屏蔽"
+        echo "------------------------------------------------------------"
+        red    "  0. 返回上级菜单"
+        echo "============================================================"
+        reading "请选择 [0-3]: " c
+        case "$c" in
+            1|2)
+                yellow "[*] 正在获取大陆域名/IP 规则集 (geosite-cn / geoip-cn)..."
+                if ! download_cn_rulesets; then
+                    red "[✗] 规则集不可用，已保持原状态"
+                    echo
+                    reading "按回车继续..." _
+                    continue
+                fi
+                prev=$(block_cn_mode)
+                if [[ "$c" == "1" ]]; then echo "domain_ip" > "$WORKDIR/block_cn.txt"; else echo "domain" > "$WORKDIR/block_cn.txt"; fi
+                if apply_main_node_outbound && apply_changes; then
+                    if [[ "$c" == "1" ]]; then
+                        green "[✓] 已开启大陆域名 + IP 屏蔽 (geosite-cn + geoip-cn → reject)"
+                    else
+                        green "[✓] 已开启大陆域名屏蔽 (geosite-cn → reject)"
+                    fi
+                else
+                    red "[✗] 应用失败，已回滚到原状态"
+                    echo "$prev" > "$WORKDIR/block_cn.txt"
+                    apply_main_node_outbound >/dev/null 2>&1
+                    apply_changes >/dev/null 2>&1
+                fi
+                echo
+                reading "按回车继续..." _
+                ;;
+            3)
+                prev=$(block_cn_mode)
+                echo "off" > "$WORKDIR/block_cn.txt"
+                if apply_main_node_outbound && apply_changes; then
+                    green "[✓] 已关闭大陆域名/IP 屏蔽"
+                else
+                    red "[✗] 应用失败，已回滚到原状态"
+                    echo "$prev" > "$WORKDIR/block_cn.txt"
+                    apply_main_node_outbound >/dev/null 2>&1
+                    apply_changes >/dev/null 2>&1
+                fi
+                echo
+                reading "按回车继续..." _
+                ;;
+            0) return 0 ;;
+        esac
+    done
+}
+
 apply_main_node_outbound() {
     local cfg="$WORKDIR/sb.json"
     [[ -f "$cfg" ]] || return 1
 
+    local block_cn
+    block_cn=$(block_cn_mode)
     local warp_enabled warp_mode warp_endpoint warp_port warp_pvk warp_ipv6 warp_res
     warp_enabled=$(cat "$WORKDIR/warp_enabled.txt" 2>/dev/null || echo "false")
     warp_mode=$(cat "$WORKDIR/warp_mode.txt" 2>/dev/null || echo "all")
@@ -2576,6 +2687,8 @@ apply_main_node_outbound() {
       --argjson warp_res "$warp_res" \
       --arg psi_en "$psi_main_enabled" \
       --argjson psi_port "$psi_main_port" \
+      --arg block_cn "$block_cn" \
+      --arg rs_dir "$WORKDIR/rule_sets" \
       '
       .dns = {
         "servers": [
@@ -2610,6 +2723,23 @@ apply_main_node_outbound() {
           ((.outbound | type == "string") and ((.outbound | (startswith("psiphon-") and . != "psiphon-main-out")) or (.outbound | (startswith("proxy-") or startswith("custom-")))))
         );
       .route.rules = [(.route.rules // [])[] | select(is_secondary_rule)] |
+
+      # 大陆域名/IP 屏蔽: 规则集声明 + reject 规则必须排在兜底路由(ip_version/ip_cidr)之前
+      .route.rule_set = [(.route.rule_set // [])[] | select(.tag != "geosite-cn" and .tag != "geoip-cn")] |
+      if $block_cn == "off" then . else
+        .route.rule_set += [{"type": "local", "tag": "geosite-cn", "format": "binary", "path": ($rs_dir + "/geosite-cn.srs")}] |
+        (if $block_cn == "domain_ip" then
+           .route.rule_set += [{"type": "local", "tag": "geoip-cn", "format": "binary", "path": ($rs_dir + "/geoip-cn.srs")}]
+         else . end) |
+        .route.rules = (
+          [{"action": "sniff"}, {"rule_set": ["geosite-cn"], "action": "reject"}]
+          + (if $block_cn == "domain_ip" then
+               [{"action": "resolve", "strategy": "prefer_ipv4"}, {"rule_set": ["geoip-cn"], "action": "reject"}]
+             else [] end)
+          + .route.rules
+        )
+      end |
+      if ((.route.rule_set // []) | length) == 0 then del(.route.rule_set) else . end |
       
       if $warp_en == "true" then
         # 基础 WARP Endpoint 配置 (保持双栈 allowed_ips 放行，由路由层精确控制分流)
@@ -3135,10 +3265,11 @@ configure_warp_outbound() {
         blue   "  8. 恢复默认 WARP 节点"
         blue   "  9. 重置 WARP 注册凭证"
         green  " 10. 实时检测主节点出口 IP"
+        green  " 11. 屏蔽大陆域名/IP (防上报)"
         echo "------------------------------------------------------------"
         red    "  0. 返回主菜单"
         echo "============================================================"
-        reading "请选择 [0-10, q]: " new_choice
+        reading "请选择 [0-11, q]: " new_choice
 
         case "$new_choice" in
             1)
@@ -3261,6 +3392,9 @@ configure_warp_outbound() {
                 warp_egress_test
                 echo
                 reading "按回车继续..." _
+                ;;
+            11|cn|block)
+                configure_block_mainland
                 ;;
             0|q|Q|"")
                 return 0
