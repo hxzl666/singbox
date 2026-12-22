@@ -1757,39 +1757,33 @@ auto_migrate_legacy_nodes() {
 cleanup_orphan_secondary_nodes() {
     local cfg="$WORKDIR/sb.json"
     [[ -f "$cfg" ]] || return 0
-
     local valid_tags=("direct" "block" "warp-out" "psiphon-main-out")
-
-    local psi_insts
-    mapfile -t psi_insts < <(get_all_psiphon_instances 2>/dev/null)
+    local valid_inbounds=("vless-reality-in" "vmess-ws-in" "trojan-ws-in" "hy2-in" "tuic-in" "anytls-in" "socks-loopback")
+    local psi_insts; mapfile -t psi_insts < <(get_all_psiphon_instances 2>/dev/null)
     for cc in "${psi_insts[@]}"; do
-        [[ -n "$cc" ]] && valid_tags+=("psiphon-${cc,,}" "psiphon-warp-${cc,,}")
+        [[ -n "$cc" ]] || continue
+        local lcc="${cc,,}"
+        valid_tags+=("psiphon-${lcc}" "psiphon-warp-${lcc}")
+        valid_inbounds+=("hy2-psi-${lcc}-in" "tuic-psi-${lcc}-in" "vless-psi-${lcc}-in" "socks-cfon-${lcc}-in")
     done
-
-    local proxy_tags
-    mapfile -t proxy_tags < <(get_all_proxy_groups 2>/dev/null)
+    local proxy_tags; mapfile -t proxy_tags < <(get_all_proxy_groups 2>/dev/null)
     for tag in "${proxy_tags[@]}"; do
-        [[ -n "$tag" ]] && valid_tags+=("${tag}-out")
+        [[ -n "$tag" ]] || continue
+        valid_tags+=("${tag}" "${tag}-out" "outbound-${tag}" "${tag}_out")
+        valid_inbounds+=("hy2-${tag}-in" "tuic-${tag}-in" "vless-${tag}-in")
     done
-
     local tmp_clean=$(mktemp)
-    if jq --argjson valids "$(printf '%s\n' "${valid_tags[@]}" | jq -R . | jq -s .)" '
+    if jq --argjson valids "$(printf '%s\n' "${valid_tags[@]}" | jq -R . | jq -s .)" --argjson valid_inbounds "$(printf '%s\n' "${valid_inbounds[@]}" | jq -R . | jq -s .)" '
+      .inbounds = [(.inbounds // [])[] | select(.tag as $t | (($valid_inbounds | index($t)) != null) or (((($t | test("^(hy2|tuic|vless)-.+-in$")) or ($t | test("^socks-cfon-.+-in$"))) | not)))] |
       .outbounds = [.outbounds[] | select(.tag as $t | ($valids | index($t)) != null)] |
       .endpoints = [(.endpoints // [])[] | select(.tag as $t | ($valids | index($t)) != null)] |
-      .route.rules = [
-        .route.rules[] |
-        select(
-          (has("outbound") | not) or
-          (.outbound as $o | ($valids | index($o)) != null)
-        )
-      ]
+      .route.rules = [.route.rules[] | select((has("outbound") | not) or (.outbound as $o | ($valids | index($o)) != null))]
     ' "$cfg" > "$tmp_clean" 2>/dev/null && jq -e . "$tmp_clean" >/dev/null 2>&1; then
         mv -f "$tmp_clean" "$cfg"
     else
         rm -f "$tmp_clean"
     fi
 }
-
 # 纯 jq/bash 解析外部代理链接
 parse_proxy_url_to_json() {
     local url="$1"
@@ -5152,24 +5146,10 @@ proxy_egress_menu() {
                         sed -i "/^${del_tag}$/d" "$PROXY_GROUPS_DIR/groups.txt"
                         local tmp_j=$(mktemp)
                         jq --arg dt "$del_tag" '
-                        .outbounds = [.outbounds[] | select(
-                          .tag != $dt and
-                          .tag != ($dt + "-out") and
-                          .tag != ("outbound-" + $dt) and
-                          .tag != ($dt + "_out")
-                        )] |
-                        .inbounds = [.inbounds[] | select(
-                          .tag != ("hy2-" + $dt + "-in") and
-                          .tag != ("tuic-" + $dt + "-in") and
-                          .tag != ("vless-" + $dt + "-in") and
-                          (.tag | contains($dt) | not)
-                        )] |
-                        .route.rules = [.route.rules[] | select(
-                          .outbound != $dt and
-                          .outbound != ($dt + "-out") and
-                          .outbound != ("outbound-" + $dt) and
-                          .outbound != ($dt + "_out")
-                        )]
+                        ([.route.rules[]? | select(.outbound == $dt or .outbound == ($dt + "-out") or .outbound == ("outbound-" + $dt) or .outbound == ($dt + "_out")) | (.inbound // []) | if type == "array" then .[] else . end] | unique) as $dead_inbounds |
+                        .outbounds = [.outbounds[] | select(.tag != $dt and .tag != ($dt + "-out") and .tag != ("outbound-" + $dt) and .tag != ($dt + "_out"))] |
+                        .inbounds = [.inbounds[] | select((.tag as $t | ($dead_inbounds | index($t)) == null) and .tag != ("hy2-" + $dt + "-in") and .tag != ("tuic-" + $dt + "-in") and .tag != ("vless-" + $dt + "-in"))] |
+                        .route.rules = [.route.rules[] | select(.outbound != $dt and .outbound != ($dt + "-out") and .outbound != ("outbound-" + $dt) and .outbound != ($dt + "_out"))]
                         ' "$WORKDIR/sb.json" > "$tmp_j" 2>/dev/null && jq -e . "$tmp_j" >/dev/null 2>&1 && mv -f "$tmp_j" "$WORKDIR/sb.json"
                         cleanup_orphan_secondary_nodes
                         apply_changes
