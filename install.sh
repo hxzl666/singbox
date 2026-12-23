@@ -5263,6 +5263,26 @@ OB_EOF
     fi
 }
 
+
+# 把用户输入（列表序号 或 tag）解析成 tag，序号按 groups 数组顺序（1 起，与菜单 [N] 对应）
+resolve_proxy_tag_input() {
+    local inp="$1"; shift
+    local -n _groups_ref="$1"; shift
+    if [[ "$inp" =~ ^[0-9]+$ ]]; then
+        local n=$((10#$inp))
+        if (( n >= 1 && n <= ${#_groups_ref[@]} )); then
+            echo "${_groups_ref[$((n-1))]}"
+            return 0
+        fi
+        return 1
+    fi
+    if [[ " ${_groups_ref[*]} " == *" $inp "* ]] || proxy_group_exists "$inp"; then
+        echo "$inp"
+        return 0
+    fi
+    return 1
+}
+
 proxy_egress_menu() {
     auto_migrate_legacy_nodes
     while true; do
@@ -5325,11 +5345,12 @@ proxy_egress_menu() {
                 if [[ ${#groups[@]} -eq 0 ]]; then
                     yellow "暂无代理节点组"
                 else
-                    reading "请输入要修改的 tag (如 proxy-1): " edit_tag
-                    if proxy_group_exists "$edit_tag"; then
+                    reading "请输入要修改的序号 (如 1) 或 tag (如 proxy-1): " edit_inp
+                    local edit_tag=""
+                    if edit_tag=$(resolve_proxy_tag_input "$edit_inp" groups); then
                         edit_proxy_outbound_by_source "$edit_tag"
                     else
-                        red "未找到代理节点组: $edit_tag"
+                        red "未找到代理节点组: $edit_inp"
                     fi
                 fi
                 ;;
@@ -5337,8 +5358,17 @@ proxy_egress_menu() {
                 if [[ ${#groups[@]} -eq 0 ]]; then
                     yellow "暂无代理节点组"
                 else
-                    reading "请输入要删除的 tag (如 proxy-1): " del_tag
-                    if proxy_group_exists "$del_tag" || [[ -d "${PROXY_GROUPS_DIR}/$del_tag" ]] || grep -qx "$del_tag" "$PROXY_GROUPS_DIR/groups.txt" 2>/dev/null; then
+                    reading "请输入要删除的序号 (如 1) 或 tag (如 proxy-1): " del_inp
+                    local del_tag=""
+                    resolve_proxy_tag_input "$del_inp" groups >/dev/null || { red "未找到代理节点组: $del_inp"; del_tag="__invalid__"; }
+                    if [[ "$del_tag" == "__invalid__" ]]; then
+                        red "取消删除"
+                    else
+                        del_tag=$(resolve_proxy_tag_input "$del_inp" groups)
+                    fi
+                    if [[ "$del_tag" == "__invalid__" ]]; then
+                        :
+                    elif proxy_group_exists "$del_tag" || [[ -d "${PROXY_GROUPS_DIR}/$del_tag" ]] || grep -qx "$del_tag" "$PROXY_GROUPS_DIR/groups.txt" 2>/dev/null; then
                         systemctl disable --now "mihomo-${del_tag}.service" >/dev/null 2>&1 || true
                         rm -f "/etc/systemd/system/mihomo-${del_tag}.service"
                         rm -rf "/etc/s-box/mihomo_${del_tag}"
