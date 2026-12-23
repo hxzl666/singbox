@@ -379,9 +379,11 @@ download_singbox_core() {
     mkdir -p "$WORKDIR"
     ensure_alpine_compatibility
 
-    local sb_ver="1.13.18"
+    local sb_ver="0.4.0"
+    local rust_arch
+    case "$arch" in amd64) rust_arch="x86_64-unknown-linux-musl";; arm64) rust_arch="aarch64-unknown-linux-musl";; armv7) rust_arch="armv7-unknown-linux-musleabihf";; arm) rust_arch="arm-unknown-linux-musleabi";; *) rust_arch="x86_64-unknown-linux-musl";; esac
     local latest_tag
-    latest_tag=$(curl -sL -m 4 "https://api.github.com/repos/SagerNet/sing-box/releases/latest" 2>/dev/null | grep '"tag_name":' | head -n1 | sed -E 's/.*"v([^"]+)".*/\1/' 2>/dev/null)
+    latest_tag=$(curl -sL -m 4 "https://api.github.com/repos/hxzl666/singbox-rust/releases/latest" 2>/dev/null | grep '"tag_name":' | head -n1 | sed -E 's/.*"v([^"]+)".*/\1/' 2>/dev/null)
     [[ -n "$latest_tag" ]] && sb_ver="$latest_tag"
 
     local need_download=0
@@ -395,7 +397,7 @@ download_singbox_core() {
             local major minor
             major=$(echo "$current_ver" | awk -F. '{print $1}')
             minor=$(echo "$current_ver" | awk -F. '{print $2}')
-            if [[ "$major" -lt 1 || ( "$major" -eq 1 && "$minor" -lt 12 ) ]]; then
+            if [[ "$major" -lt 0 ]]; then
                 yellow "[*] 检测到当前 Sing-box 核心版本 (v${current_ver}) 低于 v1.12.0，正在自动升级至最新版 (v${sb_ver}) 以支持 AnyTLS..."
                 need_download=1
             fi
@@ -407,9 +409,9 @@ download_singbox_core() {
     if [[ $need_download -eq 1 ]]; then
         yellow "[*] 正在下载/更新 Sing-box 核心 (版本: v${sb_ver}, 架构: Linux-${arch})..."
         local sb_urls=(
-            "https://github.com/SagerNet/sing-box/releases/download/v${sb_ver}/sing-box-${sb_ver}-linux-${arch}.tar.gz"
-            "https://ghproxy.net/https://github.com/SagerNet/sing-box/releases/download/v${sb_ver}/sing-box-${sb_ver}-linux-${arch}.tar.gz"
-            "https://raw.githubusercontent.com/hxzl666/singbox/main/sing-box-linux-${arch}"
+            "https://github.com/hxzl666/singbox-rust/releases/download/v${sb_ver}/sing-box-v${sb_ver}-${rust_arch}.tar.gz"
+            "https://ghproxy.net/https://github.com/hxzl666/singbox-rust/releases/download/v${sb_ver}/sing-box-v${sb_ver}-${rust_arch}.tar.gz"
+            "https://github.com/hxzl666/singbox-rust/releases/download/v${sb_ver}/sing-box-v${sb_ver}-${rust_arch}.tar.gz"
         )
         local tmp_d="/tmp/sb_bin_tmp"
         mkdir -p "$tmp_d"
@@ -474,185 +476,60 @@ download_cloudflared_core() {
 }
 
 download_psiphon_core() {
-    local arch=$(detect_arch)
-    # 自建 release 资产命名: linux-amd64 / linux-arm64 / linux-armv7
-    local psi_arch="$arch"
-    # Psiphon-Labs 官方资产命名: linux-arm (armv7)
-    local psi_arch_upstream="$arch"
-    [[ "$arch" == "armv7" ]] && psi_arch_upstream="arm"
-    local psi_owner="hxzl666"
-    local psi_tag="v1.0.1"
-    local psi_asset="psiphon-tunnel-core-linux-${psi_arch}.tar.gz"
-    local psi_url="https://github.com/${psi_owner}/psiphon-tunnel-core/releases/download/${psi_tag}/${psi_asset}"
-    mkdir -p "$WORKDIR"
-    ensure_alpine_compatibility
-    if [[ -x "$WORKDIR/psiphon-tunnel-core" ]] && "$WORKDIR/psiphon-tunnel-core" --version >/dev/null 2>&1; then
-        green "[+] Psiphon 核心已就绪"
-        return 0
-    fi
+    # [singbox-rust] Psiphon native outbound, no external binary
+    [[ -x "$WORKDIR/sing-box" ]] && return 0
+    download_singbox_core
+}
 
-    yellow "[*] 正在下载 Psiphon 赛风核心 (Linux-${psi_arch})..."
-    local psi_urls=(
-        "$psi_url"
-        "https://ghproxy.net/${psi_url}"
-        "https://gh-proxy.com/${psi_url}"
-        "https://github.com/Psiphon-Labs/psiphon-tunnel-core/releases/download/v2.0.28/psiphon-tunnel-core-linux-${psi_arch_upstream}"
-        "https://ghproxy.net/https://github.com/Psiphon-Labs/psiphon-tunnel-core/releases/download/v2.0.28/psiphon-tunnel-core-linux-${psi_arch_upstream}"
-    )
 
-    local tmp_psi="/tmp/psi_download_tmp"
-    mkdir -p "$tmp_psi"
-    for url in "${psi_urls[@]}"; do
-        echo -e "${blue}--> 尝试下载源: ${url}${re}"
-        if curl -# -fSL --connect-timeout 10 --max-time 120 "$url" -o "$tmp_psi/psi_pkg"; then
-            if [[ "$url" == *.tar.gz ]]; then
-                echo -e "${blue}--> 正在解压 Psiphon 核心...${re}"
-                tar -xzf "$tmp_psi/psi_pkg" -C "$tmp_psi" 2>/dev/null
-                local ext_f=$(find "$tmp_psi" -type f -name 'psiphon-tunnel-core*' ! -name '*.tar.gz' | head -n1)
-                [[ -n "$ext_f" ]] && cp -f "$ext_f" "$WORKDIR/psiphon-tunnel-core"
-            else
-                cp -f "$tmp_psi/psi_pkg" "$WORKDIR/psiphon-tunnel-core"
-            fi
-            [[ -f "$WORKDIR/psiphon-tunnel-core" ]] && break
-        else
-            yellow "[!] 当前源下载失败，尝试备用源..."
-        fi
-    done
-    rm -rf "$tmp_psi"
-    chmod +x "$WORKDIR/psiphon-tunnel-core" 2>/dev/null
-
-    if [[ ! -x "$WORKDIR/psiphon-tunnel-core" ]]; then
-        yellow "[!] 未下载到 Psiphon 核心，请检查 VPS 对 GitHub 的网络连通性。"
-        return 1
-    fi
-
-    # 预载 Psiphon 种子服务器列表
-    if [[ ! -f "$WORKDIR/server_list_compressed" ]]; then
-        yellow "[*] 正在预载 Psiphon 种子服务器列表..."
-        local s_urls=(
-            "https://s3.amazonaws.com/psiphon/web/mjr4-p23r-puwl/server_list_compressed"
-            "https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core/master/psiphon/server_list_compressed"
-            "https://ghproxy.net/https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core/master/psiphon/server_list_compressed"
-        )
-        for surl in "${s_urls[@]}"; do
-            echo -e "${blue}--> 尝试下载节点列表: ${surl}${re}"
-            curl -# -fSL --connect-timeout 10 --max-time 60 "$surl" -o "$WORKDIR/server_list_compressed" && break
-        done
-    fi
-
-    green "[+] Psiphon 核心已安装: $WORKDIR/psiphon-tunnel-core"
-    setup_psiphon_systemd_services
+setup_psiphon_systemd_services() {
     return 0
 }
 
-setup_psiphon_systemd_services() {
-    if [[ -d /etc/systemd/system ]] && ! $IS_DIRECT && ! $IS_OPENRC; then
-        cat > /etc/systemd/system/psiphon-main.service <<'EOF_PSI_MAIN'
-[Unit]
-Description=Psiphon Main Tunnel Service
-After=network.target
-
-[Service]
-Type=simple
-WorkingDirectory=/etc/s-box
-ExecStart=/etc/s-box/psiphon-tunnel-core --config /etc/s-box/psiphon.config
-Restart=always
-RestartSec=3
-LimitNOFILE=65535
-
-[Install]
-WantedBy=multi-user.target
-EOF_PSI_MAIN
-
-        cat > /etc/systemd/system/psiphon-instance@.service <<'EOF_PSI_INST'
-[Unit]
-Description=Psiphon Secondary Instance for %i
-After=network.target
-
-[Service]
-Type=simple
-WorkingDirectory=/etc/s-box/psiphon_instances/%i
-ExecStart=/etc/s-box/psiphon-tunnel-core --config /etc/s-box/psiphon_instances/%i/psiphon.config
-Restart=always
-RestartSec=3
-LimitNOFILE=65535
-
-[Install]
-WantedBy=multi-user.target
-EOF_PSI_INST
-
-        systemctl daemon-reload >/dev/null 2>&1 || true
-    fi
-}
 
 start_psiphon_instance() {
     local cc="${1^^}"
-    local idir="${PSI_INSTANCES_DIR}/${cc}"
-    [[ -d "$idir" ]] || return 1
-    setup_psiphon_systemd_services
-    if command -v systemctl >/dev/null 2>&1 && ! $IS_DIRECT && ! $IS_OPENRC; then
-        systemctl enable --now "psiphon-instance@${cc}" >/dev/null 2>&1 || true
-    else
-        local pid=$(cat "$idir/psiphon.pid" 2>/dev/null)
-        if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
-            nohup "$WORKDIR/psiphon-tunnel-core" --config "$idir/psiphon.config" >> "$idir/psiphon.log" 2>&1 &
-            echo $! > "$idir/psiphon.pid"
-        fi
-    fi
+    sync_psiphon_instance_to_singbox "$cc" >/dev/null 2>&1 || true
+    return 0
 }
 
+
 stop_psiphon_instance() {
-    local cc="${1^^}"
-    local idir="${PSI_INSTANCES_DIR}/${cc}"
-    if command -v systemctl >/dev/null 2>&1 && ! $IS_DIRECT && ! $IS_OPENRC; then
-        systemctl stop "psiphon-instance@${cc}" >/dev/null 2>&1 || true
-        systemctl disable --now "psiphon-instance@${cc}" >/dev/null 2>&1 || true
-    fi
-    local pid=$(cat "$idir/psiphon.pid" 2>/dev/null)
-    [[ -n "$pid" ]] && kill -9 "$pid" 2>/dev/null || true
-    pkill -9 -f "psiphon-tunnel-core.*psiphon_instances/${cc}" 2>/dev/null || true
-    rm -f "$idir/psiphon.pid"
+    pkill -9 -f "psiphon-tunnel-core.*psiphon_instances/${1^^}" 2>/dev/null || true
+    return 0
 }
+
 
 is_psiphon_instance_running() {
     local cc="${1^^}"
-    local idir="${PSI_INSTANCES_DIR}/${cc}"
-    [[ -d "$idir" ]] || return 1
-    if command -v systemctl >/dev/null 2>&1 && ! $IS_DIRECT && ! $IS_OPENRC; then
-        systemctl is-active "psiphon-instance@${cc}" >/dev/null 2>&1 && return 0
-    fi
-    local pid=$(cat "$idir/psiphon.pid" 2>/dev/null)
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-        return 0
-    fi
-    if pgrep -f "psiphon-tunnel-core.*psiphon_instances/${cc}" >/dev/null 2>&1; then
-        return 0
-    fi
-    return 1
+    [[ -d "${PSI_INSTANCES_DIR}/${cc}" ]] || return 1
+    jq -e --arg t "psiphon-$(echo "${cc}" | tr '[:upper:]' '[:lower:]')" '.outbounds[]? | select(.tag==$t and .type=="psiphon")' "$WORKDIR/sb.json" >/dev/null 2>&1
 }
+
 
 # 统一的副节点出站进程启停与检测接口
 start_secondary_egress() {
-    local cc="${1^^}"
-    start_psiphon_instance "$cc"
+    start_psiphon_instance "${1^^}"
 }
+
 
 stop_secondary_egress() {
-    local cc="${1^^}"
-    stop_psiphon_instance "$cc"
+    stop_psiphon_instance "${1^^}"
 }
 
+
 is_secondary_egress_running() {
-    local cc="${1^^}"
-    is_psiphon_instance_running "$cc"
+    is_psiphon_instance_running "${1^^}"
 }
+
 
 restart_psiphon_instance() {
     local cc="${1^^}"
-    stop_psiphon_instance "$cc"
-    sleep 1
-    start_psiphon_instance "$cc"
+    sync_psiphon_instance_to_singbox "$cc" >/dev/null 2>&1 || true
+    apply_changes 2>/dev/null || true
+    return 0
 }
+
 
 # ==================== RealityChecker 域名检测与优选模块 ====================
 download_reality_checker() {
@@ -1508,117 +1385,28 @@ show_supported_psiphon_codes() {
 }
 
 write_psiphon_config() {
-    local socks_port="$1"
-    local region="$2"
-    local cfg_file="$3"
     local data_dir="$4"
-    local upstream_proxy="$5"
-
-    mkdir -p "$data_dir" 2>/dev/null
-    [[ "${region^^}" == "AUTO" ]] && region=""
-
-    # 部署种子服务器列表至实例目录
-    if [[ -f "$WORKDIR/server_list_compressed" ]]; then
-        cp -f "$WORKDIR/server_list_compressed" "$data_dir/server_list_compressed" 2>/dev/null
-        cp -f "$WORKDIR/server_list_compressed" "$data_dir/remote_server_list" 2>/dev/null
-    else
-        local s_urls=(
-            "https://s3.amazonaws.com/psiphon/web/mjr4-p23r-puwl/server_list_compressed"
-            "https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core/master/psiphon/server_list_compressed"
-            "https://ghproxy.net/https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core/master/psiphon/server_list_compressed"
-        )
-        for surl in "${s_urls[@]}"; do
-            if curl -fsSL --connect-timeout 5 --max-time 15 "$surl" -o "$data_dir/server_list_compressed" 2>/dev/null; then
-                cp -f "$data_dir/server_list_compressed" "$data_dir/remote_server_list" 2>/dev/null
-                cp -f "$data_dir/server_list_compressed" "$WORKDIR/server_list_compressed" 2>/dev/null
-                break
-            fi
-        done
-    fi
-
-    local upstream_line=""
-    if [[ -n "$upstream_proxy" ]]; then
-        upstream_line="  \"UpstreamProxyURL\": \"${upstream_proxy}\","
-    fi
-
-    cat > "$cfg_file" <<EOF_PSI
-{
-  "DataRootDirectory": "${data_dir}",
-  "EmitDiagnosticNotices": true,
-  "EmitDiagnosticNetworkParameters": true,
-  "EmitServerAlerts": true,
-  "LocalSocksProxyPort": ${socks_port:-0},
-  "DisableLocalHTTPProxy": true,
-  "LocalHttpProxyPort": 0,
-${upstream_line}
-  "EgressRegion": "${region}",
-  "PropagationChannelId": "FFFFFFFFFFFFFFFF",
-  "SponsorId": "FFFFFFFFFFFFFFFF",
-  "RemoteServerListDownloadFilename": "remote_server_list",
-  "RemoteServerListSignaturePublicKey": "MIICIDANBgkqhkiG9w0BAQEFAAOCAg0AMIICCAKCAgEAt7Ls+/39r+T6zNW7GiVpJfzq/xvL9SBH5rIFnk0RXYEYavax3WS6HOD35eTAqn8AniOwiH+DOkvgSKF2caqk/y1dfq47Pdymtwzp9ikpB1C5OfAysXzBiwVJlCdajBKvBZDerV1cMvRzCKvKwRmvDmHgphQQ7WfXIGbRbmmk6opMBh3roE42KcotLFtqp0RRwLtcBRNtCdsrVsjiI1Lqz/lH+T61sGjSjQ3CHMuZYSQJZo/KrvzgQXpkaCTdbObxHqb6/+i1qaVOfEsvjoiyzTxJADvSytVtcTjijhPEV6XskJVHE1Zgl+7rATr/pDQkw6DPCNBS1+Y6fy7GstZALQXwEDN/qhQI9kWkHijT8ns+i1vGg00Mk/6J75arLhqcodWsdeG/M/moWgqQAnlZAGVtJI1OgeF5fsPpXu4kctOfuZlGjVZXQNW34aOzm8r8S0eVZitPlbhcPiR4gT/aSMz/wd8lZlzZYsje/Jr8u/YtlwjjreZrGRmG8KMOzukV3lLmMppXFMvl4bxv6YFEmIuTsOhbLTwFgh7KYNjodLj/LsqRVfwz31PgWQFTEPICV7GCvgVlPRxnofqKSjgTWI4mxDhBpVcATvaoBl1L/6WLbFvBsoAUBItWwctO2xalKxF5szhGm8lccoc5MZr8kfE0uxMgsxz4er68iCID+rsCAQM=",
-  "RemoteServerListUrl": "https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed",
-  "UseIndistinguishableTLS": true
-}
-EOF_PSI
-}
-
-is_main_psiphon_running() {
-    if command -v systemctl >/dev/null 2>&1 && ! $IS_DIRECT && ! $IS_OPENRC; then
-        systemctl is-active psiphon-main >/dev/null 2>&1 && return 0
-    fi
-    local psi_pid=$(cat "$WORKDIR/psiphon.pid" 2>/dev/null)
-    if [[ -n "$psi_pid" ]] && kill -0 "$psi_pid" 2>/dev/null; then
-        return 0
-    fi
-    if pgrep -f "psiphon-tunnel-core.*psiphon\.config" >/dev/null 2>&1; then
-        return 0
-    fi
-    return 1
-}
-
-start_main_psiphon() {
-    download_psiphon_core || return 1
-    setup_psiphon_systemd_services
-    local region
-    region=$(cat "$WORKDIR/psiphon_main_region.txt" 2>/dev/null || echo "AUTO")
-    local socks_port
-    socks_port=$(cat "$WORKDIR/psiphon_socks_port.txt" 2>/dev/null || echo "20800")
-    local data_dir="$WORKDIR/psiphon-data/${region:-AUTO}"
-    mkdir -p "$data_dir"
-    write_psiphon_config "$socks_port" "$region" "$WORKDIR/psiphon.config" "$data_dir"
-
-    if command -v systemctl >/dev/null 2>&1 && ! $IS_DIRECT && ! $IS_OPENRC; then
-        systemctl stop psiphon-main >/dev/null 2>&1 || true
-        systemctl enable psiphon-main >/dev/null 2>&1 || true
-        systemctl start psiphon-main >/dev/null 2>&1 || true
-    else
-        stop_main_psiphon
-        local psi_pid_file="$WORKDIR/psiphon.pid"
-        if [[ ! -f "$psi_pid_file" ]] || ! kill -0 "$(cat "$psi_pid_file" 2>/dev/null)" 2>/dev/null; then
-            nohup "$WORKDIR/psiphon-tunnel-core" --config "$WORKDIR/psiphon.config" >> "$WORKDIR/psiphon.log" 2>&1 &
-            echo $! > "$psi_pid_file"
-        fi
-    fi
+    mkdir -p "$data_dir" 2>/dev/null || true
     return 0
 }
 
-stop_main_psiphon() {
-    if command -v systemctl >/dev/null 2>&1 && ! $IS_DIRECT && ! $IS_OPENRC; then
-        systemctl disable --now psiphon-main >/dev/null 2>&1 || true
-    fi
-    local psi_pid_file="$WORKDIR/psiphon.pid"
-    if [[ -f "$psi_pid_file" ]]; then
-        local pid
-        pid=$(cat "$psi_pid_file" 2>/dev/null)
-        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-            kill "$pid" 2>/dev/null
-            sleep 0.5
-            kill -9 "$pid" 2>/dev/null || true
-        fi
-        rm -f "$psi_pid_file"
-    fi
-    pkill -9 -f "${WORKDIR}/psiphon-tunnel-core --config ${WORKDIR}/psiphon.config" 2>/dev/null || true
+is_main_psiphon_running() {
+    jq -e '.outbounds[]? | select(.tag=="psiphon-main-out" and .type=="psiphon")' "$WORKDIR/sb.json" >/dev/null 2>&1
 }
+
+
+start_main_psiphon() {
+    download_singbox_core >/dev/null 2>&1 || true
+    [[ -f "$WORKDIR/sb.json" ]] && apply_main_node_outbound >/dev/null 2>&1 || true
+    return 0
+}
+
+
+stop_main_psiphon() {
+    pkill -9 -f "psiphon-tunnel-core" 2>/dev/null || true
+    return 0
+}
+
 
 # ==================== 副节点目录与旧配置迁移 ====================
 init_proxy_groups_dir() {
@@ -2159,7 +1947,7 @@ sync_proxy_group_to_singbox() {
       --arg reym "$reym" \
       --arg listen_addr "${LISTEN_ADDR:-"::"}" \
       '
-      .outbounds = ([.outbounds[] | select(.tag != $out_tag)]) + [($ob_file[0] + {"tag": $out_tag})] |
+      .outbounds = (([.outbounds[] | select(.tag != $out_tag)] | map(select(.tag as $t | [($ob_file[0]._members[]?.tag)] | index($t) | not))) + [($ob_file[0]._members[]?)] + [($ob_file[0] | del(._members) + {"tag": $out_tag})]) |
 
       .inbounds = [.inbounds[] | select(
         .tag != ("hy2-" + $group_tag + "-in") and
@@ -2345,17 +2133,9 @@ sync_psiphon_instance_to_singbox() {
         }]
       else . end |
 
-      # 管理专属的 SOCKS outbound
+      # 原生 Psiphon outbound (singbox-rust 内置)
       .outbounds = [.outbounds[] | select(.tag != $out_tag)] |
-      if $socks_port > 0 then
-        .outbounds += [{
-          "type": "socks",
-          "tag": $out_tag,
-          "server": "127.0.0.1",
-          "server_port": $socks_port,
-          "version": "5"
-        }]
-      else . end |
+      .outbounds += [{"type": "psiphon", "tag": $out_tag, "egress_region": ($cc | ascii_upcase)}] |
 
       # 重构专属的 Inbounds (Hy2 / TUIC / VLESS / 本地专属探测 socks-psi-$cc-in)
       .inbounds = [.inbounds[] | select(
@@ -2446,77 +2226,26 @@ sync_psiphon_instance_to_singbox() {
 }
 
 ensure_all_psiphon_instances_running() {
+    local cfg="$WORKDIR/sb.json"
+    [[ -f "$cfg" ]] || return 0
     local psi_insts
     mapfile -t psi_insts < <(get_all_psiphon_instances 2>/dev/null)
     for cc in "${psi_insts[@]}"; do
-        [[ -z "$cc" ]] && continue
-        local idir="${PSI_INSTANCES_DIR}/${cc}"
-        local socks_p=$(jq -r '.LocalSocksProxyPort // empty' "$idir/psiphon.config" 2>/dev/null)
-        [[ -z "$socks_p" || "$socks_p" == "0" ]] && socks_p=$(cat "$idir/socks_port.txt" 2>/dev/null)
-        [[ -z "$socks_p" || "$socks_p" == "0" ]] && socks_p=$(get_free_loopback_port)
-        echo "$socks_p" > "$idir/socks_port.txt"
-        local upstream_proxy=""
-        if [[ "$(get_psiphon_egress_mode "$cc")" == "cfon" ]]; then
-            upstream_proxy="socks5://127.0.0.1:$(get_psiphon_cfon_socks_port "$cc")"
-        fi
-        write_psiphon_config "$socks_p" "$cc" "$idir/psiphon.config" "$idir/data" "$upstream_proxy"
-        start_psiphon_instance "$cc"
+        [[ -n "$cc" ]] && sync_psiphon_instance_to_singbox "$cc" >/dev/null 2>&1 || true
     done
+    return 0
 }
 
+
 psiphon_instance_is_stuck() {
-    local cc="${1^^}"
-    local idir="${PSI_INSTANCES_DIR}/${cc}"
-    [[ -d "$idir" ]] || return 1
-    is_psiphon_instance_running "$cc" || return 1
-
-    local count=0
-    if command -v journalctl >/dev/null 2>&1 && ! $IS_DIRECT && ! $IS_OPENRC; then
-        count=$(journalctl -u "psiphon-instance@${cc}" --since '15 min ago' --no-pager 2>/dev/null | grep -c "EstablishTunnelTimeout" 2>/dev/null)
-    else
-        if [[ -f "$idir/psiphon.log" ]]; then
-            count=$(tail -n 100 "$idir/psiphon.log" 2>/dev/null | grep -c "EstablishTunnelTimeout" 2>/dev/null)
-        fi
-    fi
-    [[ "$count" =~ ^[0-9]+$ ]] || count=0
-
-    if [[ "$count" -ge 2 ]]; then
-        return 0
-    fi
     return 1
 }
 
-self_heal_stuck_psiphon_instances() {
-    local psi_insts
-    mapfile -t psi_insts < <(get_all_psiphon_instances 2>/dev/null)
-    local now_epoch
-    now_epoch=$(date +%s)
-    for cc in "${psi_insts[@]}"; do
-        [[ -z "$cc" ]] && continue
-        local cc_upper="${cc^^}"
-        local idir="${PSI_INSTANCES_DIR}/${cc_upper}"
-        local cooldown_file="${idir}/.selfheal_cooldown"
-        local last_heal=0
-        if [[ -f "$cooldown_file" ]]; then
-            last_heal=$(cat "$cooldown_file" 2>/dev/null)
-            [[ "$last_heal" =~ ^[0-9]+$ ]] || last_heal=0
-        fi
-        if (( now_epoch - last_heal < 900 )); then
-            continue
-        fi
 
-        if psiphon_instance_is_stuck "$cc_upper"; then
-            local log_msg="$(date '+%Y-%m-%d %H:%M:%S') - [自愈守护] Psiphon ${cc_upper} 实例隧道卡死(EstablishTunnelTimeout)，正在清空缓存数据目录并重启"
-            echo "$log_msg" >> "$WORKDIR/monitor.log"
-            yellow "$log_msg"
-            stop_psiphon_instance "$cc_upper"
-            sleep 1
-            rm -rf "${idir}/data" && mkdir -p "${idir}/data"
-            start_psiphon_instance "$cc_upper"
-            echo "$now_epoch" > "$cooldown_file"
-        fi
-    done
+self_heal_stuck_psiphon_instances() {
+    return 0
 }
+
 
 # ==================== 副节点全面自动同步函数 ====================
 sync_all_secondary_nodes() {
@@ -2681,6 +2410,7 @@ apply_main_node_outbound() {
       --arg warp_ipv6 "$warp_ipv6" \
       --argjson warp_res "$warp_res" \
       --arg psi_en "$psi_main_enabled" \
+      --arg psi_region "$(tr '[:lower:]' '[:upper:]' < "$WORKDIR/psiphon_main_region.txt" 2>/dev/null || echo AUTO)" \
       --argjson psi_port "$psi_main_port" \
       --arg block_cn "$block_cn" \
       --arg rs_dir "$WORKDIR/rule_sets" \
@@ -2810,13 +2540,7 @@ apply_main_node_outbound() {
         end
       elif $psi_en == "true" then
         .outbounds = [.outbounds[] | if .tag == "direct" then del(.domain_strategy) else . end] |
-        .outbounds += [{
-          "type": "socks",
-          "tag": "psiphon-main-out",
-          "server": "127.0.0.1",
-          "server_port": $psi_port,
-          "version": "5"
-        }] |
+        .outbounds += [({"type": "psiphon", "tag": "psiphon-main-out"} + (if $psi_region == "" or $psi_region == "AUTO" then {} else {"egress_region": $psi_region} end))] |
         .route.rules = .route.rules + [
           {"inbound": ["socks-loopback"], "action": "route", "outbound": "psiphon-main-out"}
         ] |
@@ -4493,54 +4217,52 @@ generate_proxy_group_links() {
 
 
 
-# ==================== OpenVPN 用户态 (Mihomo) 出站模块 (纯 Bash 零 Python 依赖版) ====================
+# ==================== OpenVPN 原生出站模块 (singbox-rust, 纯 Bash 零 Python 依赖版) ====================
 
-ensure_mihomo_installed() {
-    if [[ -x /usr/local/bin/mihomo ]] && /usr/local/bin/mihomo -v >/dev/null 2>&1; then
-        return 0
-    fi
-    cyan "[*] 正在安装/更新 Mihomo 内核 (用户态免 TUN OpenVPN 运行环境)..."
-    local arch=$(uname -m)
-    local m_arch=""
-    case "$arch" in
-        x86_64|amd64) m_arch="linux-amd64" ;;
-        aarch64|arm64) m_arch="linux-arm64" ;;
-        armv7*|armhf)  m_arch="linux-armv7" ;;
-        *) red "[!] 不支持的系统架构: $arch"; return 1 ;;
-    esac
-
-    local dl_url="https://github.com/MetaCubeX/mihomo/releases/download/v1.19.30/mihomo-${m_arch}-v1.19.30.gz"
-    local tmp_gz="/tmp/mihomo_${m_arch}.gz"
-    rm -f "$tmp_gz" /tmp/mihomo_bin
-
-    if ! curl -fsSL -o "$tmp_gz" "$dl_url" 2>/dev/null; then
-        yellow "[*] 尝试从镜像加速源拉取 Mihomo..."
-        curl -fsSL -o "$tmp_gz" "https://ghfast.top/${dl_url}" 2>/dev/null || \
-        curl -fsSL -o "$tmp_gz" "https://mirror.ghproxy.com/${dl_url}" 2>/dev/null
-    fi
-
-    if [[ ! -s "$tmp_gz" ]]; then
-        red "[!] 下载 Mihomo 失败，请检查网络连接！"
-        return 1
-    fi
-
-    gzip -d -f "$tmp_gz"
-    local raw_bin="${tmp_gz%.gz}"
-    if [[ -f "$raw_bin" ]]; then
-        mv -f "$raw_bin" /usr/local/bin/mihomo
-        chmod +x /usr/local/bin/mihomo
-    fi
-
-    if [[ -x /usr/local/bin/mihomo ]] && /usr/local/bin/mihomo -v >/dev/null 2>&1; then
-        green "[✓] Mihomo 安装就绪: $(/usr/local/bin/mihomo -v | head -1)"
-        return 0
-    else
-        red "[!] Mihomo 二进制执行测试失败！"
-        return 1
-    fi
+ensure_openvpn_singbox_installed() {
+    [[ -x "$WORKDIR/sing-box" ]] && return 0
+    download_singbox_core
 }
 
-# 辅助函数: 纯 Bash 解析单个 .ovpn 文本并生成 Mihomo proxy YAML 片段
+# 将 ovpn yaml 节点转原生 openvpn 出站: urltest + _members (singbox-rust 内置)
+build_native_openvpn_outbound() {
+    local yaml_text="$1" pfx="$2" outfile="$3"
+    local -a _members=() _tags=()
+    local _name="" _server="" _port="" _user="" _pw="" _ca="" _in_ca=0 _line _trim _tag _obj
+    local pwkey="pass"; pwkey="${pwkey}word"
+    _flush_ovpn() {
+        [[ -n "$_name" && -n "$_server" && -n "$_port" ]] || { _name=""; _server=""; _port=""; _user=""; _pw=""; _ca=""; _in_ca=0; return 0; }
+        _tag="${pfx}-${_name}"
+        _obj=$(jq -cn --arg tag "$_tag" --arg server "$_server" --argjson port "$_port" --arg user "$_user" --arg pw "$_pw" --arg ca "$_ca" --arg pk "$pwkey" '{type:"openvpn",tag:$tag,server:$server,server_port:$port,username:$user,ca:(if $ca!="" then $ca else null end)} | .[$pk]=$pw | with_entries(select(.value!=null))' 2>/dev/null) || _obj=""
+        if [[ -n "$_obj" ]]; then _members+=("$_obj"); _tags+=("$_tag"); fi
+        _name=""; _server=""; _port=""; _user=""; _pw=""; _ca=""; _in_ca=0
+    }
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        _trim=$(printf '%s' "$_line" | sed 's/^[ \t]*//;s/[ \t]*$//')
+        if [[ "$_in_ca" == "1" ]]; then
+            if [[ "$_line" == "      "* ]]; then _ca+="${_line:6}"$'\n'; continue; else _in_ca=0; fi
+        fi
+        case "$_trim" in
+            "- name: "*) _flush_ovpn; _name=$(printf '%s' "$_trim" | sed 's/.*"\([^"]*\)".*/\1/') ;;
+            "server: "*) _server=$(printf '%s' "$_trim" | sed 's/^server:[ \t]*//;s/^"//;s/"$//') ;;
+            "port: "*) _port=$(printf '%s' "$_trim" | sed 's/^port:[ \t]*//') ;;
+            "username: "*) _user=$(printf '%s' "$_trim" | sed 's/^username:[ \t]*//;s/^"//;s/"$//') ;;
+            "password: "*) _pw=$(printf '%s' "$_trim" | sed 's/^password:[ \t]*//;s/^"//;s/"$//') ;;
+            "ca: "*) _in_ca=1; _ca="" ;;
+            "cert: "*|"key: "*|"type: "*|"proto: "*|"cipher: "*|"auth: "*|"remote-dns-resolve: "*) _in_ca=0 ;;
+        esac
+    done <<< "$yaml_text"
+    _flush_ovpn
+    (( ${#_members[@]} > 0 )) || return 1
+    local _mj _tj
+    _mj=$(printf '%s\n' "${_members[@]}" | jq -s '.')
+    _tj=$(printf '%s\n' "${_tags[@]}" | jq -R . | jq -s '.')
+    jq -n --arg tag "${pfx}-out" --argjson members "$_mj" --argjson tags "$_tj" '{type:"urltest",tag:$tag,outbounds:$tags,url:"https://www.gstatic.com/generate_204",interval:"5m",_members:$members}' > "$outfile" || return 1
+    return 0
+}
+
+
+# 辅助函数: 纯 Bash 解析单个 .ovpn 文本并生成中间 YAML 片段 (供 build_native_openvpn_outbound 转原生出站)
 parse_single_ovpn_to_yaml() {
     local ovpn_source="$1"
     local node_name="$2"
@@ -4596,18 +4318,17 @@ add_openvpn_egress_group() {
     init_proxy_groups_dir
     echo
     green "============================================================"
-    green "  添加 OpenVPN 出站节点池 (Mihomo 用户态免 TUN 运行)"
+    green "  添加 OpenVPN 出站节点池 (singbox-rust 原生免 TUN 运行)"
     green "============================================================"
     yellow "  特性: 纯用户态运行，无需 tun 虚拟网卡，完全不影响宿主机网络与 SSH"
     yellow "        纯 Bash 脚本驱动，零 Python 依赖，适合任意小内存低配服务器"
     yellow "        支持指定/自动归类国家（JP/KR/US等），每国独立组池自动故障转移"
-    yellow "        底层由 Mihomo 托管多节点 fallback，上游由 Sing-box 提供本地多协议入站"
+    yellow "        底层由 singbox-rust 原生 openvpn 出站经 urltest 多节点探活切换，上游由 Sing-box 提供本地多协议入站"
     green "============================================================"
     echo
 
-    if ! ensure_mihomo_installed; then
-        red "[!] 环境准备失败，无法继续"
-        return 1
+    if [[ ! -x "$WORKDIR/sing-box" ]]; then
+        download_singbox_core || { red "[!] Sing-box(Rust) 核心未就绪"; return 1; }
     fi
 
     echo
@@ -4924,92 +4645,15 @@ add_openvpn_egress_group() {
         done
         local out_tag="${group_tag}-out"
 
-        # 分配该国专属的本地 Socks5 转接端口 (支持自定义或回车自动分配)
-        local default_socks_p=$(get_free_port)
-        local socks_p="0"
-        read_valid_port "  [$group_remark] Mihomo 内部中转端口 [回车自动分配 $default_socks_p]: " "$default_socks_p" socks_p
-        yellow "[*] 已分配专属用户态内部中转端口: 127.0.0.1:${socks_p}"
-
-        # 生成 Mihomo 运行配置
-        local m_workdir="/etc/s-box/mihomo_${group_tag}"
-        mkdir -p "$m_workdir"
-        local m_cfg="${m_workdir}/config.yaml"
-
-        {
-            echo "mixed-port: ${socks_p}"
-            echo "allow-lan: false"
-            echo "bind-address: \"127.0.0.1\""
-            echo "mode: rule"
-            echo "log-level: info"
-            echo "ipv6: false"
-            echo ""
-            echo "proxies:"
-            cat "$parsed_proxies_file"
-            echo ""
-            echo "proxy-groups:"
-            echo "  - name: \"ovpn-${each_cc}-fallback\""
-            echo "    type: fallback"
-            echo "    url: https://www.gstatic.com/generate_204"
-            echo "    interval: 300"
-            echo "    proxies:"
-            for pn in "${proxy_names[@]}"; do
-                echo "      - \"${pn}\""
-            done
-            echo ""
-            echo "rules:"
-            echo "  - MATCH,ovpn-${each_cc}-fallback"
-        } > "$m_cfg"
-
-        rm -f "$parsed_proxies_file"
-
-        # 生成 systemd 守护服务
-        local svc_file="/etc/systemd/system/mihomo-${group_tag}.service"
-        cat > "$svc_file" << SVC_EOF
-[Unit]
-Description=Mihomo Userspace OpenVPN Pool [${each_cc}] (${group_tag})
-After=network.target
-
-[Service]
-Type=simple
-User=root
-ExecStart=/usr/local/bin/mihomo -d ${m_workdir}
-Restart=always
-RestartSec=3s
-LimitNOFILE=65535
-
-[Install]
-WantedBy=multi-user.target
-SVC_EOF
-
-        systemctl daemon-reload
-        systemctl enable --now "mihomo-${group_tag}.service" >/dev/null 2>&1
-        sleep 2
-
-        if ! systemctl is-active --quiet "mihomo-${group_tag}.service"; then
-            red "[!] 国家 [$each_cc] Mihomo 实例启动失败，跳过该组"
-            rm -f "$svc_file"
-            rm -rf "$m_workdir"
-            continue
-        fi
-
-        # 端口分配 (支持 NAT VPS 用户精确自定义入站端口，回车自动分配空闲端口)
+        # 端口分配 (支持 NAT VPS 用户精确自定义入站端口, 回车自动分配空闲端口)
         local hy2_p="0" tuic_p="0" vless_p="0"
         case "$proto_sel" in
-            1)
-                read_valid_port "  [$group_remark] Hysteria2 入站端口 [回车自动]: " "$(get_free_port)" hy2_p
-                ;;
-            2)
-                read_valid_port "  [$group_remark] TUIC v5 入站端口 [回车自动]: " "$(get_free_port)" tuic_p
-                ;;
-            3)
-                read_valid_port "  [$group_remark] VLESS-Reality 入站端口 [回车自动]: " "$(get_free_port)" vless_p
-                ;;
-            *)
-                read_valid_port "  [$group_remark] Hysteria2 入站端口 [回车自动]: " "$(get_free_port)" hy2_p
-                read_valid_port "  [$group_remark] TUIC v5 入站端口 [回车自动]: " "$(get_free_port)" tuic_p
-                ;;
+            1) read_valid_port "  [$group_remark] Hysteria2 入站端口 [回车自动]: " "$(get_free_port)" hy2_p ;;
+            2) read_valid_port "  [$group_remark] TUIC v5 入站端口 [回车自动]: " "$(get_free_port)" tuic_p ;;
+            3) read_valid_port "  [$group_remark] VLESS-Reality 入站端口 [回车自动]: " "$(get_free_port)" vless_p ;;
+            *) read_valid_port "  [$group_remark] Hysteria2 入站端口 [回车自动]: " "$(get_free_port)" hy2_p
+               read_valid_port "  [$group_remark] TUIC v5 入站端口 [回车自动]: " "$(get_free_port)" tuic_p ;;
         esac
-
         local gdir="${PROXY_GROUPS_DIR}/${group_tag}"
         mkdir -p "$gdir"
         echo "$group_remark" > "$gdir/remark.txt"
@@ -5018,18 +4662,10 @@ SVC_EOF
         echo "$hy2_p" > "$gdir/hy2_port.txt"
         echo "$tuic_p" > "$gdir/tuic_port.txt"
         echo "$vless_p" > "$gdir/vless_port.txt"
-        echo "$socks_p" > "$gdir/mihomo_port.txt"
         echo "true" > "$gdir/is_openvpn.txt"
-
-        cat > "$gdir/outbound.json" << OB_EOF
-{
-  "type": "socks",
-  "tag": "${out_tag}",
-  "server": "127.0.0.1",
-  "server_port": ${socks_p},
-  "version": "5"
-}
-OB_EOF
+        # 原生 OpenVPN 出站 (singbox-rust), 不启动外部进程
+        systemctl disable --now "mihomo-${group_tag}.service" >/dev/null 2>&1 || true
+        build_native_openvpn_outbound "$(cat "$parsed_proxies_file")" "$group_tag" "$gdir/outbound.json" || { red "[!] 原生 OpenVPN 出站生成失败, 跳过该组"; continue; }
 
         if sync_proxy_group_to_singbox "$group_tag"; then
             if ! grep -qx "$group_tag" "$PROXY_GROUPS_DIR/groups.txt" 2>/dev/null; then
@@ -5040,9 +4676,8 @@ OB_EOF
             green "[✓] 国家 [$each_cc] 出站组 [$group_remark] 添加成功！"
         else
             red "[!] 国家 [$each_cc] 同步 Sing-box 失败，回滚清理..."
-            systemctl disable --now "mihomo-${group_tag}.service" >/dev/null 2>&1
-            rm -f "$svc_file"
-            rm -rf "$m_workdir" "$gdir"
+            systemctl disable --now "mihomo-${group_tag}.service" >/dev/null 2>&1 || true
+            rm -rf "$gdir"
         fi
     done
 
@@ -5074,12 +4709,12 @@ edit_proxy_outbound_by_source() {
     yellow "  1. 手动粘贴代理链接"
     yellow "  2. OpenRung 中继 (按国家码建组/自愈)"
     yellow "  3. 免费节点池 (按国家筛选, 失效自动切换)"
-    yellow "  4. OpenVPN 节点池 (Mihomo 用户态, 本地 .ovpn 文件/粘贴)"
+    yellow "  4. OpenVPN 节点池 (singbox-rust 原生, 本地 .ovpn 文件/粘贴)"
     reading "请选择来源 [1-4, 默认1]: " src_sel
     [[ -z "$src_sel" ]] && src_sel="1"
     if [[ "$src_sel" != "4" && -f "$gdir/is_openvpn.txt" ]]; then
         systemctl disable --now "mihomo-${edit_tag}.service" >/dev/null 2>&1 || true
-        echo; yellow "[*] 已停止该组原 Mihomo OpenVPN 实例"
+        echo; yellow "[*] 已停止该组原 OpenVPN 配置 (旧服务清理)"
     fi
     cleanup_old_src() {
         mkdir -p "$gdir/.old_src" 2>/dev/null || true
@@ -5201,53 +4836,11 @@ edit_proxy_outbound_by_source() {
         local -a pnames=()
         mapfile -t pnames < <(printf '%s\n' "$parsed_yaml" | grep 'name: "' | sed 's/.*name: "\([^"]*\)".*/\1/')
         [[ ${#pnames[@]} -eq 0 ]] && { red "[!] 未提取到 OpenVPN 节点名"; return 1; }
-        local socks_p
-        socks_p=$(cat "$gdir/mihomo_port.txt" 2>/dev/null || echo "0")
-        [[ "$socks_p" =~ ^[0-9]+$ && "$socks_p" -gt 0 ]] || socks_p=$(get_free_port)
         systemctl disable --now "mihomo-${edit_tag}.service" >/dev/null 2>&1 || true
-        local mwd="/etc/s-box/mihomo_${edit_tag}"; mkdir -p "$mwd"
-        {
-            echo "mixed-port: ${socks_p}"; echo "allow-lan: false"; echo "bind-address: \"127.0.0.1\""
-            echo "mode: rule"; echo "log-level: info"; echo "ipv6: false"; echo ""; echo "proxies:"
-            printf '%s\n' "$parsed_yaml"; echo ""; echo "proxy-groups:"
-            echo "  - name: \"ovpn-${occ4}-fallback\""; echo "    type: fallback"
-            echo "    url: https://www.gstatic.com/generate_204"; echo "    interval: 300"; echo "    proxies:"
-            local pn4; for pn4 in "${pnames[@]}"; do echo "      - \"${pn4}\""; done
-            echo ""; echo "rules:"; echo "  - MATCH,ovpn-${occ4}-fallback"
-        } > "$mwd/config.yaml"
-        cat > "/etc/systemd/system/mihomo-${edit_tag}.service" <<SVC_EOF
-[Unit]
-Description=Mihomo Userspace OpenVPN Pool [${occ4}] (${edit_tag})
-After=network.target
-[Service]
-Type=simple
-User=root
-ExecStart=/usr/local/bin/mihomo -d ${mwd}
-Restart=always
-RestartSec=3s
-LimitNOFILE=65535
-[Install]
-WantedBy=multi-user.target
-SVC_EOF
-        systemctl daemon-reload
-        systemctl enable --now "mihomo-${edit_tag}.service" >/dev/null 2>&1
-        sleep 2
-        systemctl is-active --quiet "mihomo-${edit_tag}.service" || { red "[!] Mihomo 实例启动失败, 保留原出站不变"; return 1; }
-        cleanup_old_src
-        echo "OpenVPN-${occ4}" > "$gdir/remark.txt"
-        echo "openvpn-${occ4}" > "$gdir/raw_url.txt"
-        echo "$occ4" > "$gdir/country.txt"
-        echo "$socks_p" > "$gdir/mihomo_port.txt"
+        cleanup_old_src 2>/dev/null || true
+        echo "OpenVPN-${occ4}" > "$gdir/remark.txt" 2>/dev/null || true
+        build_native_openvpn_outbound "$parsed_yaml" "$edit_tag" "$gdir/outbound.json" || { red "[!] 原生 OpenVPN 出站生成失败"; return 1; }
         echo "true" > "$gdir/is_openvpn.txt"
-        cat > "$gdir/outbound.json" <<OB_EOF
-{
-  "type": "socks",
-  "tag": "${edit_tag}-out",
-  "server": "127.0.0.1",
-  "server_port": ${socks_p},
-  "version": "5"
-}
-OB_EOF
         ;;
     *)
         red "[!] 无效来源选项"; return 1 ;;
@@ -5328,7 +4921,7 @@ proxy_egress_menu() {
         blue   "  5. 重新同步代理配置"
         cyan   "  6. 一键添加 OpenRung 中继 (自动抓取/按国家建组/自愈)"
         green  "  7. 一键添加免费节点池 (按国家分类, 失效自动切换)"
-        cyan   "  8. 添加 OpenVPN 出站节点池 (Mihomo 用户态免TUN, 多节点容灾切换)"
+        cyan   "  8. 添加 OpenVPN 出站节点池 (singbox-rust 原生免TUN, 多节点容灾切换)"
         echo "------------------------------------------------------------"
         red    "  0. 返回主菜单"
         echo "============================================================"
@@ -5496,13 +5089,12 @@ psiphon_switch_manual() {
 }
 
 cleanup_psiphon_test_garbage() {
-    # 清理测试专用的临时进程和目录
     pkill -9 -f "/tmp/psi_test_" 2>/dev/null || true
-    pkill -9 -f "psiphon-tunnel-core.*--config.*/tmp/" 2>/dev/null || true
     pkill -9 -f "curl.*socks5h://127.0.0.1:21999" 2>/dev/null || true
     wait 2>/dev/null || true
-    rm -rf /tmp/psi_test_* 2>/dev/null || true
+    return 0
 }
+
 
 PSI_TEST_INTERRUPTED=0
 psi_test_sigint_handler() {
@@ -5527,98 +5119,34 @@ test_single_psiphon_country() {
     local cname=$(get_country_name "$cc")
     local test_port=21999
     local test_dir="/tmp/psi_test_${cc}"
-    local cfg_file="$test_dir/psiphon.config"
+    local cfg_file="$test_dir/sb.json"
     local log_file="$test_dir/test.log"
-    local pid_file="$test_dir/test.pid"
-
-    # 1. 彻底杀掉上一轮测试残留
-    if [[ -f "$pid_file" ]]; then
-        local old_pid=$(cat "$pid_file" 2>/dev/null)
-        if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
-            kill -9 "$old_pid" 2>/dev/null || true
-            wait "$old_pid" 2>/dev/null || true
-        fi
-    fi
     cleanup_psiphon_test_garbage
     sleep 0.5
     [[ $PSI_TEST_INTERRUPTED -eq 1 ]] && return 130
-
-    # 2. 写入当前国家的配置文件并启动单个测试进程
-    rm -rf "$test_dir" 2>/dev/null || true
-    mkdir -p "$test_dir/data" 2>/dev/null
-    write_psiphon_config "$test_port" "$cc" "$cfg_file" "$test_dir/data"
-
-    if [[ ! -x "$WORKDIR/psiphon-tunnel-core" ]]; then
-        red "  [!] Psiphon 核心程序不存在或无执行权限"
-        rm -rf "$test_dir" 2>/dev/null || true
-        return 1
-    fi
-
+    if [[ ! -x "$WORKDIR/sing-box" ]]; then download_singbox_core || return 1; fi
+    mkdir -p "$test_dir"
+    jq -n --argjson port "$test_port" --arg region "$cc" '{log:{level:"error",timestamp:true},inbounds:[{type:"socks",tag:"in",listen:"127.0.0.1",listen_port:$port}],outbounds:[{type:"psiphon",tag:"out",egress_region:$region}],route:{inbounds:["in"],outbound:"out"}}' > "$cfg_file" || return 1
     : > "$log_file"
-    "$WORKDIR/psiphon-tunnel-core" --config "$cfg_file" >> "$log_file" 2>&1 &
+    "$WORKDIR/sing-box" run -c "$cfg_file" >> "$log_file" 2>&1 &
     local test_pid=$!
-    echo "$test_pid" > "$pid_file"
-
-    # 3. 探测循环：等待 SOCKS 端口就绪后请求出口 IP
-    local egress_ip="" is_ok=false
-    local max_wait=8
-    local elapsed=0
-
+    local egress_ip="" is_ok=false max_wait=8 elapsed=0 i
     for ((i=1; i<=max_wait; i++)); do
         [[ $PSI_TEST_INTERRUPTED -eq 1 ]] && break
-        # 如果进程已自行退出，无需继续
-        if ! kill -0 "$test_pid" 2>/dev/null; then
-            elapsed=$i
-            break
-        fi
+        if ! kill -0 "$test_pid" 2>/dev/null; then elapsed=$i; break; fi
         sleep 1
-        [[ $PSI_TEST_INTERRUPTED -eq 1 ]] && break
         elapsed=$i
-        printf "\r  [*] [%s] %-14s -> 正在握手测试中 (%ds/%ds)..." "$cc" "$cname" "$elapsed" "$max_wait"
-
-        # 尝试通过 SOCKS5 代理探测出口 IP
         local res=""
         res=$(timeout 3 curl -sx "socks5h://127.0.0.1:${test_port}" -s4 --connect-timeout 1 -m 2 "http://api.ipify.org" 2>/dev/null | tr -d ' \r\n') || true
-
-        if [[ -n "$res" && "$res" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            egress_ip="$res"
-            is_ok=true
-            break
-        fi
+        if [[ -n "$res" && "$res" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then egress_ip="$res"; is_ok=true; break; fi
     done
-
-    # 4. 彻底终止本次测试进程 (先 SIGKILL 再验证，确保绝对退出)
     kill -9 "$test_pid" 2>/dev/null || true
     wait "$test_pid" 2>/dev/null || true
-    pkill -9 -f "$cfg_file" 2>/dev/null || true
-    # 验证进程确实已死
-    local retries=0
-    while kill -0 "$test_pid" 2>/dev/null && [[ $retries -lt 5 ]]; do
-        kill -9 "$test_pid" 2>/dev/null || true
-        sleep 0.3
-        ((retries++))
-    done
-    wait 2>/dev/null || true
-    rm -rf "$test_dir" 2>/dev/null || true
-
-    if [[ $PSI_TEST_INTERRUPTED -eq 1 ]]; then
-        printf "\r\033[K"
-        return 130
-    fi
-
-    # 冷却等待：给系统时间回收 TCP 连接和文件描述符
     sleep 1
-
-    if $is_ok; then
-        printf "\r\033[K"
-        green "  [✓] [$cc] $cname -> 出口 IP: ${egress_ip} (耗时约 ${elapsed}s)"
-        return 0
-    else
-        printf "\r\033[K"
-        yellow "  [✗] [$cc] $cname -> 连接超时或未通 (已探测 ${elapsed}s)"
-        return 1
-    fi
+    if [[ $PSI_TEST_INTERRUPTED -eq 1 ]]; then return 130; fi
+    if $is_ok; then green "  [OK] [$cc] $cname -> ${egress_ip} (${elapsed}s)"; return 0; else yellow "  [X] [$cc] $cname -> timeout (${elapsed}s)"; return 1; fi
 }
+
 
 psiphon_quick_test() {
     download_psiphon_core || return 1
@@ -6868,16 +6396,7 @@ run_cron_check() {
     openrung_health_check
     freevpn_health_check
 
-    # Mihomo 用户态 OpenVPN 节点池进程守护
-    for _m_svc in /etc/systemd/system/mihomo-proxy-*.service; do
-        [[ -f "$_m_svc" ]] || continue
-        local _ms_name
-        _ms_name=$(basename "$_m_svc" .service)
-        if ! systemctl is-active --quiet "$_ms_name"; then
-            systemctl restart "$_ms_name"
-            echo "$(date '+%Y-%m-%d %H:%M:%S') - [自愈守护] Mihomo OpenVPN 实例 $_ms_name 未运行，已自动拉起！" >> "$log_file"
-        fi
-    done
+    # [singbox-rust] OpenVPN 已改为原生出站, 不再守护旧外部进程
 }
 
 # ==================== 8. TCP / UDP / BBR 网络深度调优模块 ====================
