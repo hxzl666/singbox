@@ -5308,7 +5308,8 @@ proxy_egress_menu() {
             3)
 
                 edit_proxy_outbound_by_source "$edit_tag"
-                continue                if [[ ${#groups[@]} -eq 0 ]]; then
+                continue
+                if [[ ${#groups[@]} -eq 0 ]]; then
                     yellow "暂无代理节点组"
                 else
                     reading "请输入要修改的 tag (如 proxy-1): " edit_tag
