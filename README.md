@@ -2,7 +2,7 @@
 
 一款轻量、极速且高度模块化的 **Sing-box** 多协议节点与多出口路由管理脚本。支持 **6 大主流协议**、**Cloudflare Argo 隧道穿透**、**WARP 智能分流/全局出站**、**Psiphon 赛风 28 国多出口独立副节点组** 以及 **自定义外部代理出站中转**。
 
-> **统一核心（singbox-rust）**：本脚本完全依赖 [hxzl666/singbox-rust](https://github.com/hxzl666/singbox-rust) 的 `sing-box` 核心发行包（含原生 `psiphon` 与 `openvpn` 出站）。主节点、赛风副节点组与 OpenVPN 节点池共用同一核心进程，不再下载原版 sing-box、Mihomo 或外部 Psiphon 二进制。
+> **统一核心（singbox-rust v0.4.0）**：主节点、赛风副节点组等其余出站全部依赖 [hxzl666/singbox-rust](https://github.com/hxzl666/singbox-rust) v0.4.0 的 `sing-box` 核心发行包（含原生 `psiphon` 出站），不再下载原版 sing-box 或外部赛风二进制。OpenVPN 节点池暂由 Mihomo 承载（singbox-rust 原生 OpenVPN 对 VPN Gate TCP/证书节点连通性未验证通过，后续再切换）。
 
 ---
 
@@ -33,7 +33,7 @@
 - **自定义外部代理副节点组**：支持导入外部代理节点（VLESS / VLESS-Reality / VMess / Trojan / Shadowsocks / Hysteria2 / TUIC），自动配置专属本地入站中转。VLESS-Reality 链接自动解析 Reality 公钥 / short_id / SNI / flow，可直接导入 OpenRung 等中继节点。
 - **OpenRung 中继一键接入 + 自愈**：自动抓取 OpenRung Broker 最新中继列表并按国家分类建组（每个国家独立节点组，自动保存该国全部备用中继）；每分钟自动探测各中继出口 IP，失效自动切换同国备用中继并重建配置，全程轻量探测（严格超时 + 用完即杀 + 自动清理缓存，绝不占用服务器资源）。
 - **免费节点池一键接入 + 自愈**：支持自由部署的免费节点池订阅（如 Cloudflare Workers 拉取/筛选举的免费节点，按国家重命名后分发）一键接入，交互式输入订阅地址与密钥（脚本不内置任何地址，源码公开安全）；订阅节点自动按国家/地区分类建组，每分钟自动探测出口，失效自动切换组内下一个节点并重建配置，全程轻量探测。
-- **OpenVPN 节点池 (singbox-rust 原生免 TUN / 自动国家分类与指定)**：由 singbox-rust 内置原生 `openvpn` 出站承载，无需创建 `tun0` 虚拟网卡，完全不触碰宿主机网络路由表与 SSH 连接（零断网风险）；不再下载或运行 Mihomo 等外部进程；支持一键批量抓取 VPN Gate 免费真实家宽节点并**自动按国家（JP/KR/US/VN等）归类筛选与指定部署**、支持输入国家代码或序号多选/范围/全部一键建组、支持导入本地 `.ovpn` 单文件或多节点目录并指定国家标签、手动粘贴配置/Base64；每个国家自动构建独立 `urltest` 策略组（组内多个原生 `openvpn` 出站探活切换）实现该国内多节点热备与故障自动切换；上游无缝对接 Sing-box 本地独立入站（Hysteria2 / TUIC / VLESS-Reality），实现外部客户端直连指定国家家宽出网。
+- **OpenVPN 节点池 (Mihomo 用户态免 TUN / 自动国家分类与指定)**：暂由 Mihomo 用户态进程托管多节点 fallback，上游由 Sing-box (singbox-rust v0.4.0) 提供本地多协议入站 (Hysteria2 / TUIC / VLESS-Reality)，无需创建 `tun0` 虚拟网卡，完全不触碰宿主机网络路由表与 SSH 连接；支持一键批量抓取 VPN Gate 免费真实家宽节点并**自动按国家（JP/KR/US/VN等）归类筛选与指定部署**、支持输入国家代码或序号多选/范围/全部一键建组、支持导入本地 `.ovpn` 单文件或多节点目录并指定国家标签、手动粘贴配置/Base64；每个国家独立 Mihomo 实例与本地 SOCKS5 中转端口，进程由自愈守护拉起。
 
 ### 4. Cloudflare Argo 隧道穿透
 - 自动部署并管理 Cloudflare Argo 临时隧道，无需自有域名与公网开放端口，即可实现全球 CDN 加速与流量穿透。

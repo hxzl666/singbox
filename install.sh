@@ -382,10 +382,6 @@ download_singbox_core() {
     local sb_ver="0.4.0"
     local rust_arch
     case "$arch" in amd64) rust_arch="x86_64-unknown-linux-musl";; arm64) rust_arch="aarch64-unknown-linux-musl";; armv7) rust_arch="armv7-unknown-linux-musleabihf";; arm) rust_arch="arm-unknown-linux-musleabi";; *) rust_arch="x86_64-unknown-linux-musl";; esac
-    local latest_tag
-    latest_tag=$(curl -sL -m 4 "https://api.github.com/repos/hxzl666/singbox-rust/releases/latest" 2>/dev/null | grep '"tag_name":' | head -n1 | sed -E 's/.*"v([^"]+)".*/\1/' 2>/dev/null)
-    [[ -n "$latest_tag" ]] && sb_ver="$latest_tag"
-
     local need_download=0
     if [[ ! -x "$WORKDIR/sing-box" || "$force" == "force" ]]; then
         need_download=1
@@ -4217,52 +4213,60 @@ generate_proxy_group_links() {
 
 
 
-# ==================== OpenVPN 原生出站模块 (singbox-rust, 纯 Bash 零 Python 依赖版) ====================
+# ==================== OpenVPN 用户态 (Mihomo) 出站模块 (纯 Bash 零 Python 依赖版) ====================
 
-ensure_openvpn_singbox_installed() {
-    [[ -x "$WORKDIR/sing-box" ]] && return 0
-    download_singbox_core
+ensure_mihomo_installed() {
+    if [[ -x /usr/local/bin/mihomo ]] && /usr/local/bin/mihomo -v >/dev/null 2>&1; then
+        return 0
+    fi
+    cyan "[*] 正在安装/更新 Mihomo 内核 (用户态免 TUN OpenVPN 运行环境)..."
+    local arch=$(uname -m)
+    local m_arch=""
+    case "$arch" in
+        x86_64|amd64) m_arch="linux-amd64" ;;
+        aarch64|arm64) m_arch="linux-arm64" ;;
+        armv7*|armhf)  m_arch="linux-armv7" ;;
+        *) red "[!] 不支持的系统架构: $arch"; return 1 ;;
+    esac
+
+    local dl_url="https://github.com/MetaCubeX/mihomo/releases/download/v1.19.30/mihomo-${m_arch}-v1.19.30.gz"
+    local tmp_gz="/tmp/mihomo_${m_arch}.gz"
+    rm -f "$tmp_gz" /tmp/mihomo_bin
+
+    if ! curl -fsSL -o "$tmp_gz" "$dl_url" 2>/dev/null; then
+        yellow "[*] 尝试从镜像加速源拉取 Mihomo..."
+        curl -fsSL -o "$tmp_gz" "https://ghfast.top/${dl_url}" 2>/dev/null || \
+        curl -fsSL -o "$tmp_gz" "https://mirror.ghproxy.com/${dl_url}" 2>/dev/null
+    fi
+
+    if [[ ! -s "$tmp_gz" ]]; then
+        red "[!] 下载 Mihomo 失败，请检查网络连接！"
+        return 1
+    fi
+
+    gzip -d -f "$tmp_gz"
+    local raw_bin="${tmp_gz%.gz}"
+    if [[ -f "$raw_bin" ]]; then
+        mv -f "$raw_bin" /usr/local/bin/mihomo
+        chmod +x /usr/local/bin/mihomo
+    fi
+
+    if [[ -x /usr/local/bin/mihomo ]] && /usr/local/bin/mihomo -v >/dev/null 2>&1; then
+        green "[✓] Mihomo 安装就绪: $(/usr/local/bin/mihomo -v | head -1)"
+        return 0
+    else
+        red "[!] Mihomo 二进制执行测试失败！"
+        return 1
+    fi
 }
 
-# 将 ovpn yaml 节点转原生 openvpn 出站: urltest + _members (singbox-rust 内置)
-build_native_openvpn_outbound() {
-    local yaml_text="$1" pfx="$2" outfile="$3"
-    local -a _members=() _tags=()
-    local _name="" _server="" _port="" _user="" _pw="" _ca="" _in_ca=0 _line _trim _tag _obj
-    local pwkey="pass"; pwkey="${pwkey}word"
-    _flush_ovpn() {
-        [[ -n "$_name" && -n "$_server" && -n "$_port" ]] || { _name=""; _server=""; _port=""; _user=""; _pw=""; _ca=""; _in_ca=0; return 0; }
-        _tag="${pfx}-${_name}"
-        _obj=$(jq -cn --arg tag "$_tag" --arg server "$_server" --argjson port "$_port" --arg user "$_user" --arg pw "$_pw" --arg ca "$_ca" --arg pk "$pwkey" '{type:"openvpn",tag:$tag,server:$server,server_port:$port,username:$user,ca:(if $ca!="" then $ca else null end)} | .[$pk]=$pw | with_entries(select(.value!=null))' 2>/dev/null) || _obj=""
-        if [[ -n "$_obj" ]]; then _members+=("$_obj"); _tags+=("$_tag"); fi
-        _name=""; _server=""; _port=""; _user=""; _pw=""; _ca=""; _in_ca=0
-    }
-    while IFS= read -r _line || [[ -n "$_line" ]]; do
-        _trim=$(printf '%s' "$_line" | sed 's/^[ \t]*//;s/[ \t]*$//')
-        if [[ "$_in_ca" == "1" ]]; then
-            if [[ "$_line" == "      "* ]]; then _ca+="${_line:6}"$'\n'; continue; else _in_ca=0; fi
-        fi
-        case "$_trim" in
-            "- name: "*) _flush_ovpn; _name=$(printf '%s' "$_trim" | sed 's/.*"\([^"]*\)".*/\1/') ;;
-            "server: "*) _server=$(printf '%s' "$_trim" | sed 's/^server:[ \t]*//;s/^"//;s/"$//') ;;
-            "port: "*) _port=$(printf '%s' "$_trim" | sed 's/^port:[ \t]*//') ;;
-            "username: "*) _user=$(printf '%s' "$_trim" | sed 's/^username:[ \t]*//;s/^"//;s/"$//') ;;
-            "password: "*) _pw=$(printf '%s' "$_trim" | sed 's/^password:[ \t]*//;s/^"//;s/"$//') ;;
-            "ca: "*) _in_ca=1; _ca="" ;;
-            "cert: "*|"key: "*|"type: "*|"proto: "*|"cipher: "*|"auth: "*|"remote-dns-resolve: "*) _in_ca=0 ;;
-        esac
-    done <<< "$yaml_text"
-    _flush_ovpn
-    (( ${#_members[@]} > 0 )) || return 1
-    local _mj _tj
-    _mj=$(printf '%s\n' "${_members[@]}" | jq -s '.')
-    _tj=$(printf '%s\n' "${_tags[@]}" | jq -R . | jq -s '.')
-    jq -n --arg tag "${pfx}-out" --argjson members "$_mj" --argjson tags "$_tj" '{type:"urltest",tag:$tag,outbounds:$tags,url:"https://www.gstatic.com/generate_204",interval:"5m",_members:$members}' > "$outfile" || return 1
-    return 0
-}
 
 
-# 辅助函数: 纯 Bash 解析单个 .ovpn 文本并生成中间 YAML 片段 (供 build_native_openvpn_outbound 转原生出站)
+
+
+
+
+# 辅助函数: 纯 Bash 解析单个 .ovpn 文本并生成中间 YAML 片段 (供 Mihomo 节点池)
 parse_single_ovpn_to_yaml() {
     local ovpn_source="$1"
     local node_name="$2"
@@ -4318,17 +4322,18 @@ add_openvpn_egress_group() {
     init_proxy_groups_dir
     echo
     green "============================================================"
-    green "  添加 OpenVPN 出站节点池 (singbox-rust 原生免 TUN 运行)"
+    green "  添加 OpenVPN 出站节点池 (Mihomo 用户态免 TUN 运行)"
     green "============================================================"
     yellow "  特性: 纯用户态运行，无需 tun 虚拟网卡，完全不影响宿主机网络与 SSH"
     yellow "        纯 Bash 脚本驱动，零 Python 依赖，适合任意小内存低配服务器"
     yellow "        支持指定/自动归类国家（JP/KR/US等），每国独立组池自动故障转移"
-    yellow "        底层由 singbox-rust 原生 openvpn 出站经 urltest 多节点探活切换，上游由 Sing-box 提供本地多协议入站"
+    yellow "        底层由 Mihomo 托管多节点 fallback，上游由 Sing-box 提供本地多协议入站"
     green "============================================================"
     echo
 
-    if [[ ! -x "$WORKDIR/sing-box" ]]; then
-        download_singbox_core || { red "[!] Sing-box(Rust) 核心未就绪"; return 1; }
+    if ! ensure_mihomo_installed; then
+        red "[!] 环境准备失败，无法继续"
+        return 1
     fi
 
     echo
@@ -4663,9 +4668,111 @@ add_openvpn_egress_group() {
         echo "$tuic_p" > "$gdir/tuic_port.txt"
         echo "$vless_p" > "$gdir/vless_port.txt"
         echo "true" > "$gdir/is_openvpn.txt"
-        # 原生 OpenVPN 出站 (singbox-rust), 不启动外部进程
-        systemctl disable --now "mihomo-${group_tag}.service" >/dev/null 2>&1 || true
-        build_native_openvpn_outbound "$(cat "$parsed_proxies_file")" "$group_tag" "$gdir/outbound.json" || { red "[!] 原生 OpenVPN 出站生成失败, 跳过该组"; continue; }
+        local default_socks_p=$(get_free_port)
+        local socks_p="0"
+        read_valid_port "  [$group_remark] Mihomo 内部中转端口 [回车自动分配 $default_socks_p]: " "$default_socks_p" socks_p
+        yellow "[*] 已分配专属用户态内部中转端口: 127.0.0.1:${socks_p}"
+
+        # 生成 Mihomo 运行配置
+        local m_workdir="/etc/s-box/mihomo_${group_tag}"
+        mkdir -p "$m_workdir"
+        local m_cfg="${m_workdir}/config.yaml"
+
+        {
+            echo "mixed-port: ${socks_p}"
+            echo "allow-lan: false"
+            echo "bind-address: \"127.0.0.1\""
+            echo "mode: rule"
+            echo "log-level: info"
+            echo "ipv6: false"
+            echo ""
+            echo "proxies:"
+            cat "$parsed_proxies_file"
+            echo ""
+            echo "proxy-groups:"
+            echo "  - name: \"ovpn-${each_cc}-fallback\""
+            echo "    type: fallback"
+            echo "    url: https://www.gstatic.com/generate_204"
+            echo "    interval: 300"
+            echo "    proxies:"
+            for pn in "${proxy_names[@]}"; do
+                echo "      - \"${pn}\""
+            done
+            echo ""
+            echo "rules:"
+            echo "  - MATCH,ovpn-${each_cc}-fallback"
+        } > "$m_cfg"
+
+        rm -f "$parsed_proxies_file"
+
+        # 生成 systemd 守护服务
+        local svc_file="/etc/systemd/system/mihomo-${group_tag}.service"
+        cat > "$svc_file" << SVC_EOF
+[Unit]
+Description=Mihomo Userspace OpenVPN Pool [${each_cc}] (${group_tag})
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/mihomo -d ${m_workdir}
+Restart=always
+RestartSec=3s
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+SVC_EOF
+
+        systemctl daemon-reload
+        systemctl enable --now "mihomo-${group_tag}.service" >/dev/null 2>&1
+        sleep 2
+
+        if ! systemctl is-active --quiet "mihomo-${group_tag}.service"; then
+            red "[!] 国家 [$each_cc] Mihomo 实例启动失败，跳过该组"
+            rm -f "$svc_file"
+            rm -rf "$m_workdir"
+            continue
+        fi
+
+        # 端口分配 (支持 NAT VPS 用户精确自定义入站端口，回车自动分配空闲端口)
+        local hy2_p="0" tuic_p="0" vless_p="0"
+        case "$proto_sel" in
+            1)
+                read_valid_port "  [$group_remark] Hysteria2 入站端口 [回车自动]: " "$(get_free_port)" hy2_p
+                ;;
+            2)
+                read_valid_port "  [$group_remark] TUIC v5 入站端口 [回车自动]: " "$(get_free_port)" tuic_p
+                ;;
+            3)
+                read_valid_port "  [$group_remark] VLESS-Reality 入站端口 [回车自动]: " "$(get_free_port)" vless_p
+                ;;
+            *)
+                read_valid_port "  [$group_remark] Hysteria2 入站端口 [回车自动]: " "$(get_free_port)" hy2_p
+                read_valid_port "  [$group_remark] TUIC v5 入站端口 [回车自动]: " "$(get_free_port)" tuic_p
+                ;;
+        esac
+
+        local gdir="${PROXY_GROUPS_DIR}/${group_tag}"
+        mkdir -p "$gdir"
+        echo "$group_remark" > "$gdir/remark.txt"
+        echo "openvpn-${each_cc}" > "$gdir/raw_url.txt"
+        echo "$each_cc" > "$gdir/country.txt"
+        echo "$hy2_p" > "$gdir/hy2_port.txt"
+        echo "$tuic_p" > "$gdir/tuic_port.txt"
+        echo "$vless_p" > "$gdir/vless_port.txt"
+        echo "$socks_p" > "$gdir/mihomo_port.txt"
+        echo "true" > "$gdir/is_openvpn.txt"
+
+        cat > "$gdir/outbound.json" << OB_EOF
+{
+  "type": "socks",
+  "tag": "${out_tag}",
+  "server": "127.0.0.1",
+  "server_port": ${socks_p},
+  "version": "5"
+}
+OB_EOF
 
         if sync_proxy_group_to_singbox "$group_tag"; then
             if ! grep -qx "$group_tag" "$PROXY_GROUPS_DIR/groups.txt" 2>/dev/null; then
@@ -4709,12 +4816,12 @@ edit_proxy_outbound_by_source() {
     yellow "  1. 手动粘贴代理链接"
     yellow "  2. OpenRung 中继 (按国家码建组/自愈)"
     yellow "  3. 免费节点池 (按国家筛选, 失效自动切换)"
-    yellow "  4. OpenVPN 节点池 (singbox-rust 原生, 本地 .ovpn 文件/粘贴)"
+    yellow "  4. OpenVPN 节点池 (Mihomo 用户态, 本地 .ovpn 文件/粘贴)"
     reading "请选择来源 [1-4, 默认1]: " src_sel
     [[ -z "$src_sel" ]] && src_sel="1"
     if [[ "$src_sel" != "4" && -f "$gdir/is_openvpn.txt" ]]; then
         systemctl disable --now "mihomo-${edit_tag}.service" >/dev/null 2>&1 || true
-        echo; yellow "[*] 已停止该组原 OpenVPN 配置 (旧服务清理)"
+        echo; yellow "[*] 已停止该组原 Mihomo OpenVPN 实例"
     fi
     cleanup_old_src() {
         mkdir -p "$gdir/.old_src" 2>/dev/null || true
@@ -4836,11 +4943,54 @@ edit_proxy_outbound_by_source() {
         local -a pnames=()
         mapfile -t pnames < <(printf '%s\n' "$parsed_yaml" | grep 'name: "' | sed 's/.*name: "\([^"]*\)".*/\1/')
         [[ ${#pnames[@]} -eq 0 ]] && { red "[!] 未提取到 OpenVPN 节点名"; return 1; }
+    ensure_mihomo_installed || { red "[!] Mihomo 安装失败"; return 1; }
+        local socks_p
+        socks_p=$(cat "$gdir/mihomo_port.txt" 2>/dev/null || echo "0")
+        [[ "$socks_p" =~ ^[0-9]+$ && "$socks_p" -gt 0 ]] || socks_p=$(get_free_port)
         systemctl disable --now "mihomo-${edit_tag}.service" >/dev/null 2>&1 || true
-        cleanup_old_src 2>/dev/null || true
-        echo "OpenVPN-${occ4}" > "$gdir/remark.txt" 2>/dev/null || true
-        build_native_openvpn_outbound "$parsed_yaml" "$edit_tag" "$gdir/outbound.json" || { red "[!] 原生 OpenVPN 出站生成失败"; return 1; }
+        local mwd="/etc/s-box/mihomo_${edit_tag}"; mkdir -p "$mwd"
+        {
+            echo "mixed-port: ${socks_p}"; echo "allow-lan: false"; echo "bind-address: \"127.0.0.1\""
+            echo "mode: rule"; echo "log-level: info"; echo "ipv6: false"; echo ""; echo "proxies:"
+            printf '%s\n' "$parsed_yaml"; echo ""; echo "proxy-groups:"
+            echo "  - name: \"ovpn-${occ4}-fallback\""; echo "    type: fallback"
+            echo "    url: https://www.gstatic.com/generate_204"; echo "    interval: 300"; echo "    proxies:"
+            local pn4; for pn4 in "${pnames[@]}"; do echo "      - \"${pn4}\""; done
+            echo ""; echo "rules:"; echo "  - MATCH,ovpn-${occ4}-fallback"
+        } > "$mwd/config.yaml"
+        cat > "/etc/systemd/system/mihomo-${edit_tag}.service" <<SVC_EOF
+[Unit]
+Description=Mihomo Userspace OpenVPN Pool [${occ4}] (${edit_tag})
+After=network.target
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/mihomo -d ${mwd}
+Restart=always
+RestartSec=3s
+LimitNOFILE=65535
+[Install]
+WantedBy=multi-user.target
+SVC_EOF
+        systemctl daemon-reload
+        systemctl enable --now "mihomo-${edit_tag}.service" >/dev/null 2>&1
+        sleep 2
+        systemctl is-active --quiet "mihomo-${edit_tag}.service" || { red "[!] Mihomo 实例启动失败, 保留原出站不变"; return 1; }
+        cleanup_old_src
+        echo "OpenVPN-${occ4}" > "$gdir/remark.txt"
+        echo "openvpn-${occ4}" > "$gdir/raw_url.txt"
+        echo "$occ4" > "$gdir/country.txt"
+        echo "$socks_p" > "$gdir/mihomo_port.txt"
         echo "true" > "$gdir/is_openvpn.txt"
+        cat > "$gdir/outbound.json" <<OB_EOF
+{
+  "type": "socks",
+  "tag": "${edit_tag}-out",
+  "server": "127.0.0.1",
+  "server_port": ${socks_p},
+  "version": "5"
+}
+OB_EOF
         ;;
     *)
         red "[!] 无效来源选项"; return 1 ;;
@@ -4855,6 +5005,9 @@ edit_proxy_outbound_by_source() {
         return 1
     fi
 }
+
+
+# 把用户输入（列表序号 或 tag）解析成 tag，序号按 groups 数组顺序（1 起，与菜单 [N] 对应）
 
 
 # 把用户输入（列表序号 或 tag）解析成 tag，序号按 groups 数组顺序（1 起，与菜单 [N] 对应）
@@ -4921,7 +5074,7 @@ proxy_egress_menu() {
         blue   "  5. 重新同步代理配置"
         cyan   "  6. 一键添加 OpenRung 中继 (自动抓取/按国家建组/自愈)"
         green  "  7. 一键添加免费节点池 (按国家分类, 失效自动切换)"
-        cyan   "  8. 添加 OpenVPN 出站节点池 (singbox-rust 原生免TUN, 多节点容灾切换)"
+        cyan   "  8. 添加 OpenVPN 出站节点池 (Mihomo 用户态免TUN, 多节点容灾切换)"
         echo "------------------------------------------------------------"
         red    "  0. 返回主菜单"
         echo "============================================================"
@@ -6396,7 +6549,16 @@ run_cron_check() {
     openrung_health_check
     freevpn_health_check
 
-    # [singbox-rust] OpenVPN 已改为原生出站, 不再守护旧外部进程
+    # Mihomo 用户态 OpenVPN 节点池进程守护
+    for _m_svc in /etc/systemd/system/mihomo-proxy-*.service; do
+        [[ -f "$_m_svc" ]] || continue
+        local _ms_name
+        _ms_name=$(basename "$_m_svc" .service)
+        if ! systemctl is-active --quiet "$_ms_name"; then
+            systemctl restart "$_ms_name"
+            echo "$(date '+%Y-%m-%d %H:%M:%S') - [自愈守护] Mihomo OpenVPN 实例 $_ms_name 未运行，已自动拉起！" >> "$log_file"
+        fi
+    done
 }
 
 # ==================== 8. TCP / UDP / BBR 网络深度调优模块 ====================
