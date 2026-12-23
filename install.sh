@@ -5049,6 +5049,204 @@ OB_EOF
 
 
 
+# 修改出站时切换来源: 手动链接 / OpenRung / 免费节点池 / OpenVPN, 保留原入站端口不变
+edit_proxy_outbound_by_source() {
+    local edit_tag="$1"
+    local gdir="${PROXY_GROUPS_DIR}/${edit_tag}"
+    [[ -d "$gdir" ]] || { red "未找到代理节点组: $edit_tag"; return 1; }
+    echo
+    green "====== 修改出站来源: $edit_tag (入站端口不变) ======"
+    yellow "  1. 手动粘贴代理链接"
+    yellow "  2. OpenRung 中继 (按国家码建组/自愈)"
+    yellow "  3. 免费节点池 (按国家筛选, 失效自动切换)"
+    yellow "  4. OpenVPN 节点池 (Mihomo 用户态, 本地 .ovpn 文件/粘贴)"
+    reading "请选择来源 [1-4, 默认1]: " src_sel
+    [[ -z "$src_sel" ]] && src_sel="1"
+    if [[ "$src_sel" != "4" && -f "$gdir/is_openvpn.txt" ]]; then
+        systemctl disable --now "mihomo-${edit_tag}.service" >/dev/null 2>&1 || true
+        echo; yellow "[*] 已停止该组原 Mihomo OpenVPN 实例"
+    fi
+    local cleanup_old_src() {
+        mkdir -p "$gdir/.old_src" 2>/dev/null || true
+        local _cf
+        for _cf in is_openvpn.txt mihomo_port.txt freevpn_api.txt freevpn_token.txt relays.txt active_idx.txt check_ts.txt; do
+            [[ -e "$gdir/$_cf" ]] && mv -f "$gdir/$_cf" "$gdir/.old_src/" 2>/dev/null || true
+        done
+    }
+    case "$src_sel" in
+    1)
+        reading "请粘贴新的代理链接: " new_url
+        new_url=$(echo "$new_url" | tr -d ' \r\n')
+        [[ -z "$new_url" ]] && { red "[!] 链接为空"; return 1; }
+        local out_json
+        out_json=$(validate_and_parse_proxy_url "$new_url" "${edit_tag}-out")
+        [[ $? -ne 0 || -z "$out_json" ]] && return 1
+        cleanup_old_src
+        echo "$new_url" > "$gdir/raw_url.txt"
+        echo "$out_json" > "$gdir/outbound.json"
+        ;;
+    2)
+        yellow "[*] 正在从 OpenRung Broker 获取中继列表..."
+        local relays_json
+        relays_json=$(curl -s --max-time 15 -H "User-Agent: openrung/0.3.8" "https://broker.openrung.org/api/v1/relays?limit=20" 2>/dev/null)
+        echo "$relays_json" | jq -e '.relays | type == "array"' >/dev/null 2>&1 || { red "[!] 获取 OpenRung 中继列表失败"; return 1; }
+        echo "$relays_json" | jq -r '[.relays[] | (.country_code // "?")] | group_by(.) | map("\(.[0]) x\(length)") | .[]' 2>/dev/null | sed 's/^/    /'
+        reading "请输入国家码 (如 US/JP/KR): " occ
+        occ=$(echo "$occ" | tr 'a-z' 'A-Z' | tr -d ' \r\n')
+        [[ -z "$occ" ]] && { red "[!] 国家码不能为空"; return 1; }
+        local relay_urls first_url out_json
+        relay_urls=$(echo "$relays_json" | jq -r --arg cc "$occ" '[.relays[] | select((.country_code // "?") == $cc)] | sort_by(.registered_at) | .[] | "vless://\(.client_id)@\(.public_host):\(.public_port)?encryption=none&flow=xtls-rprx-vision&security=reality&sni=\(.server_name // "www.cloudflare.com")&fp=chrome&pbk=\(.reality_public_key)&sid=\(.short_id)&type=tcp"' 2>/dev/null)
+        [[ -z "$relay_urls" ]] && { red "[!] 国家 $occ 无可用中继"; return 1; }
+        first_url=$(echo "$relay_urls" | head -n 1 | tr -d ' \r\n')
+        out_json=$(validate_and_parse_proxy_url "$first_url" "${edit_tag}-out")
+        [[ $? -ne 0 || -z "$out_json" ]] && { red "[!] 首个中继链接解析失败"; return 1; }
+        cleanup_old_src
+        echo "OpenRung-${occ}" > "$gdir/remark.txt"
+        echo "$occ" > "$gdir/country.txt"
+        echo "$relay_urls" > "$gdir/relays.txt"
+        echo "0" > "$gdir/active_idx.txt"
+        echo "$first_url" > "$gdir/raw_url.txt"
+        echo "$out_json" > "$gdir/outbound.json"
+        ;;
+    3)
+        local fv_dir="$WORKDIR/freevpn" fv_api="" fv_tk=""
+        [[ -f "$gdir/freevpn_api.txt" ]] && fv_api=$(tr -d ' \r\n' < "$gdir/freevpn_api.txt")
+        [[ -f "$gdir/freevpn_token.txt" ]] && fv_tk=$(tr -d ' \r\n' < "$gdir/freevpn_token.txt")
+        if [[ -z "$fv_api" && -f "$fv_dir/api.txt" ]]; then
+            fv_api=$(sed -n '1p' "$fv_dir/api.txt" | tr -d ' \r\n')
+            fv_tk=$(sed -n '2p' "$fv_dir/api.txt" | tr -d ' \r\n')
+        fi
+        if [[ -z "$fv_api" ]]; then
+            reading "请输入订阅地址: " fv_api; fv_api=$(echo "$fv_api" | tr -d ' \r\n')
+            reading "请输入订阅密钥: " fv_tk; fv_tk=$(echo "$fv_tk" | tr -d ' \r\n')
+            [[ -n "$fv_api" ]] && { mkdir -p "$fv_dir"; echo "$fv_api" > "$fv_dir/api.txt"; echo "$fv_tk" >> "$fv_dir/api.txt"; }
+        fi
+        [[ -z "$fv_api" ]] && { red "[!] 订阅地址不能为空"; return 1; }
+        reading "请输入国家码 (如 US/JP/KR): " fcc
+        fcc=$(echo "$fcc" | tr 'a-z' 'A-Z' | tr -d ' \r\n')
+        [[ -z "$fcc" ]] && { red "[!] 国家码不能为空"; return 1; }
+        local relays_txt=""
+        if declare -F refresh_freevpn_country >/dev/null 2>&1; then
+            relays_txt=$(refresh_freevpn_country "$fv_api" "$fv_tk" "$fcc" 2>/dev/null)
+        fi
+        if [[ -z "$relays_txt" ]]; then
+            local sub_content
+            sub_content=$(curl -s --max-time 30 "${fv_api}?tok""en=${fv_tk}" 2>/dev/null)
+            printf '%s' "$sub_content" | grep -qE '://' || { local dec; dec=$(printf '%s' "$sub_content" | base64 -d 2>/dev/null); [[ -n "$dec" ]] && sub_content="$dec"; }
+            relays_txt=$(printf '%s\n' "$sub_content" | tr -d ' \r' | grep -E '^(vless|vmess|trojan|ss|hysteria2|hy2|tuic)://' | while IFS= read -r ln2; do t2="${ln2##*#}"; c2=$(echo "${t2%%-*}" | tr 'a-z' 'A-Z'); [[ "$c2" == "$fcc" ]] && echo "$ln2"; done)
+        fi
+        [[ -z "$relays_txt" ]] && { red "[!] 国家 $fcc 无可用免费节点 (检查订阅/国家码)"; return 1; }
+        local first_url="" out_json="" cand
+        while IFS= read -r cand; do
+            [[ -z "$cand" ]] && continue
+            out_json=$(validate_and_parse_proxy_url "$cand" "${edit_tag}-out" 2>/dev/null)
+            if [[ $? -eq 0 && -n "$out_json" ]]; then first_url="$cand"; break; fi
+        done <<< "$relays_txt"
+        [[ -z "$first_url" ]] && { red "[!] $fcc 节点全部解析失败"; return 1; }
+        cleanup_old_src
+        echo "FreeVPN-${fcc}" > "$gdir/remark.txt"
+        echo "$fcc" > "$gdir/country.txt"
+        echo "$fv_api" > "$gdir/freevpn_api.txt"
+        echo "$fv_tk" > "$gdir/freevpn_token.txt"
+        printf '%s\n' "$relays_txt" > "$gdir/relays.txt"
+        echo "0" > "$gdir/active_idx.txt"
+        echo "$(date +%s)" > "$gdir/check_ts.txt"
+        echo "$first_url" > "$gdir/raw_url.txt"
+        echo "$out_json" > "$gdir/outbound.json"
+        ;;
+    4)
+        echo "  1. 本地 .ovpn 文件/目录"
+        echo "  2. 粘贴 .ovpn 内容或 Base64 (Ctrl+D 结束)"
+        reading "请选择 [1-2, 默认1]: " ov_mode
+        [[ -z "$ov_mode" ]] && ov_mode="1"
+        reading "请输入国家码 (如 JP/KR/US, 默认CUSTOM): " occ4
+        occ4=$(echo "$occ4" | tr 'a-z' 'A-Z' | tr -d ' \r\n'); [[ -z "$occ4" ]] && occ4="CUSTOM"
+        local parsed_yaml="" idx=4
+        if [[ "$ov_mode" == "2" ]]; then
+            yellow "请粘贴 .ovpn 内容或 Base64:"
+            local raw4; raw4=$(cat)
+            echo "$raw4" | tr -d '\r\n ' | base64 -d >/tmp/ovpn_dec4.txt 2>/dev/null && grep -q "remote " /tmp/ovpn_dec4.txt && raw4=$(cat /tmp/ovpn_dec4.txt)
+            : > /tmp/ovpn_dec4.txt
+            parsed_yaml=$(parse_single_ovpn_to_yaml "$raw4" "ovpn-${occ4}-01" 2>/dev/null)
+        else
+            reading "请输入 .ovpn 文件或目录绝对路径: " opath
+            if [[ -d "$opath" ]]; then
+                for f4 in "$opath"/*.ovpn; do
+                    [[ -f "$f4" ]] || continue
+                    parsed_yaml+=$(parse_single_ovpn_to_yaml "$f4" "ovpn-${occ4}-$(printf '%02d' $idx)" 2>/dev/null)
+                    ((idx++))
+                done
+            elif [[ -f "$opath" ]]; then
+                parsed_yaml=$(parse_single_ovpn_to_yaml "$opath" "ovpn-${occ4}-01" 2>/dev/null)
+            else
+                red "[!] 路径不存在: $opath"; return 1
+            fi
+        fi
+        [[ -z "$parsed_yaml" ]] && { red "[!] OpenVPN 配置解析失败"; return 1; }
+        local -a pnames=()
+        mapfile -t pnames < <(printf '%s\n' "$parsed_yaml" | grep 'name: "' | sed 's/.*name: "\([^"]*\)".*/\1/')
+        [[ ${#pnames[@]} -eq 0 ]] && { red "[!] 未提取到 OpenVPN 节点名"; return 1; }
+        local socks_p
+        socks_p=$(cat "$gdir/mihomo_port.txt" 2>/dev/null || echo "0")
+        [[ "$socks_p" =~ ^[0-9]+$ && "$socks_p" -gt 0 ]] || socks_p=$(get_free_port)
+        systemctl disable --now "mihomo-${edit_tag}.service" >/dev/null 2>&1 || true
+        local mwd="/etc/s-box/mihomo_${edit_tag}"; mkdir -p "$mwd"
+        {
+            echo "mixed-port: ${socks_p}"; echo "allow-lan: false"; echo "bind-address: \"127.0.0.1\""
+            echo "mode: rule"; echo "log-level: info"; echo "ipv6: false"; echo ""; echo "proxies:"
+            printf '%s\n' "$parsed_yaml"; echo ""; echo "proxy-groups:"
+            echo "  - name: \"ovpn-${occ4}-fallback\""; echo "    type: fallback"
+            echo "    url: https://www.gstatic.com/generate_204"; echo "    interval: 300"; echo "    proxies:"
+            local pn4; for pn4 in "${pnames[@]}"; do echo "      - \"${pn4}\""; done
+            echo ""; echo "rules:"; echo "  - MATCH,ovpn-${occ4}-fallback"
+        } > "$mwd/config.yaml"
+        cat > "/etc/systemd/system/mihomo-${edit_tag}.service" <<SVC_EOF
+[Unit]
+Description=Mihomo Userspace OpenVPN Pool [${occ4}] (${edit_tag})
+After=network.target
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/mihomo -d ${mwd}
+Restart=always
+RestartSec=3s
+LimitNOFILE=65535
+[Install]
+WantedBy=multi-user.target
+SVC_EOF
+        systemctl daemon-reload
+        systemctl enable --now "mihomo-${edit_tag}.service" >/dev/null 2>&1
+        sleep 2
+        systemctl is-active --quiet "mihomo-${edit_tag}.service" || { red "[!] Mihomo 实例启动失败, 保留原出站不变"; return 1; }
+        cleanup_old_src
+        echo "OpenVPN-${occ4}" > "$gdir/remark.txt"
+        echo "openvpn-${occ4}" > "$gdir/raw_url.txt"
+        echo "$occ4" > "$gdir/country.txt"
+        echo "$socks_p" > "$gdir/mihomo_port.txt"
+        echo "true" > "$gdir/is_openvpn.txt"
+        cat > "$gdir/outbound.json" <<OB_EOF
+{
+  "type": "socks",
+  "tag": "${edit_tag}-out",
+  "server": "127.0.0.1",
+  "server_port": ${socks_p},
+  "version": "5"
+}
+OB_EOF
+        ;;
+    *)
+        red "[!] 无效来源选项"; return 1 ;;
+    esac
+    if sync_proxy_group_to_singbox "$edit_tag"; then
+        apply_changes
+        green "代理出站已更新并生效! (标识: $edit_tag, 入站端口不变)"
+        return 0
+    else
+        red "[!] 代理出站同步失败, 请检查配置!"
+        return 1
+    fi
+}
+
 proxy_egress_menu() {
     auto_migrate_legacy_nodes
     while true; do
@@ -5108,7 +5306,9 @@ proxy_egress_menu() {
                 for t in "${groups[@]}"; do generate_proxy_group_links "$t"; done
                 ;;
             3)
-                if [[ ${#groups[@]} -eq 0 ]]; then
+
+                edit_proxy_outbound_by_source "$edit_tag"
+                continue                if [[ ${#groups[@]} -eq 0 ]]; then
                     yellow "暂无代理节点组"
                 else
                     reading "请输入要修改的 tag (如 proxy-1): " edit_tag
