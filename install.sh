@@ -2106,6 +2106,7 @@ sync_proxy_group_to_singbox() {
     local group_dir="${PROXY_GROUPS_DIR}/${group_tag}"
     local cfg="$WORKDIR/sb.json"
 
+    [[ -n "$group_tag" ]] || return 1
     [[ -f "$cfg" ]] || return 1
     [[ -d "$group_dir" ]] || return 1
     local out_tag="${group_tag}-out"
@@ -2856,6 +2857,20 @@ apply_changes() {
           else . end |
           if (.route // null) != null and (.dns // null) != null then
             .route.default_domain_resolver = (.route.default_domain_resolver // "dns-direct")
+          else . end |
+          (.inbounds // [] | map(.tag // empty)) as $known_in |
+          if (.route.rules // null) != null and (.route.rules | type == "array") then
+            .route.rules = [
+              .route.rules[]
+              | (if has("inbound") then
+                   if (.inbound | type) == "array" then
+                     .inbound = [.inbound[] | select(. as $t | ($known_in | index($t)) != null)]
+                   elif (.inbound | type) == "string" then
+                     . as $rule | .inbound = (if ($known_in | index($rule.inbound)) != null then [$rule.inbound] else [] end)
+                   else .inbound = [] end
+                 else . end)
+              | select((has("inbound") | not) or ((.inbound | type) == "array" and (.inbound | length) > 0))
+            ]
           else . end
         ' /etc/s-box/sb.json > "$tmp_fix" 2>/dev/null && jq -e . "$tmp_fix" >/dev/null 2>&1; then
             mv -f "$tmp_fix" /etc/s-box/sb.json
@@ -5053,7 +5068,7 @@ OB_EOF
 edit_proxy_outbound_by_source() {
     local edit_tag="$1"
     local gdir="${PROXY_GROUPS_DIR}/${edit_tag}"
-    [[ -d "$gdir" ]] || { red "未找到代理节点组: $edit_tag"; return 1; }
+    [[ -n "$edit_tag" && -d "$gdir" ]] || { red "未找到代理节点组: $edit_tag"; return 1; }
     echo
     green "====== 修改出站来源: $edit_tag (入站端口不变) ======"
     yellow "  1. 手动粘贴代理链接"
@@ -5237,12 +5252,13 @@ OB_EOF
     *)
         red "[!] 无效来源选项"; return 1 ;;
     esac
-    if sync_proxy_group_to_singbox "$edit_tag"; then
-        apply_changes
+    cp -f "$WORKDIR/sb.json" "$gdir/.sb_backup_before_edit.json" 2>/dev/null || true
+    if sync_proxy_group_to_singbox "$edit_tag" && apply_changes; then
         green "代理出站已更新并生效! (标识: $edit_tag, 入站端口不变)"
         return 0
     else
-        red "[!] 代理出站同步失败, 请检查配置!"
+        [[ -f "$gdir/.sb_backup_before_edit.json" ]] && cp -f "$gdir/.sb_backup_before_edit.json" "$WORKDIR/sb.json" 2>/dev/null || true
+        red "[!] 代理出站同步或配置校验失败, 已保留原出站不变 (标识: $edit_tag)"
         return 1
     fi
 }
@@ -5306,30 +5322,14 @@ proxy_egress_menu() {
                 for t in "${groups[@]}"; do generate_proxy_group_links "$t"; done
                 ;;
             3)
-
-                edit_proxy_outbound_by_source "$edit_tag"
-                continue
                 if [[ ${#groups[@]} -eq 0 ]]; then
                     yellow "暂无代理节点组"
                 else
                     reading "请输入要修改的 tag (如 proxy-1): " edit_tag
                     if proxy_group_exists "$edit_tag"; then
-                        reading "请粘贴新的代理链接: " new_url
-                        new_url=$(echo "$new_url" | tr -d ' \r\n')
-                        if [[ -n "$new_url" ]]; then
-                            local out_json
-                            out_json=$(validate_and_parse_proxy_url "$new_url" "${edit_tag}-out")
-                            if [[ $? -eq 0 && -n "$out_json" ]]; then
-                                echo "$new_url" > "${PROXY_GROUPS_DIR}/$edit_tag/raw_url.txt"
-                                echo "$out_json" > "${PROXY_GROUPS_DIR}/$edit_tag/outbound.json"
-                                if sync_proxy_group_to_singbox "$edit_tag"; then
-                                    apply_changes
-                                    green "代理链接已更新并生效！"
-                                else
-                                    red "[!] 代理链接同步更新失败，请检查链接有效性！"
-                                fi
-                            fi
-                        fi
+                        edit_proxy_outbound_by_source "$edit_tag"
+                    else
+                        red "未找到代理节点组: $edit_tag"
                     fi
                 fi
                 ;;
