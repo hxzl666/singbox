@@ -5066,7 +5066,7 @@ edit_proxy_outbound_by_source() {
         systemctl disable --now "mihomo-${edit_tag}.service" >/dev/null 2>&1 || true
         echo; yellow "[*] 已停止该组原 Mihomo OpenVPN 实例"
     fi
-    local cleanup_old_src() {
+    cleanup_old_src() {
         mkdir -p "$gdir/.old_src" 2>/dev/null || true
         local _cf
         for _cf in is_openvpn.txt mihomo_port.txt freevpn_api.txt freevpn_token.txt relays.txt active_idx.txt check_ts.txt; do
