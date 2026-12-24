@@ -388,17 +388,18 @@ install_system_dependencies() {
     fi
 }
 
-resolve_latest_singbox_version() {
-    local tag="" headers=""
+resolve_latest_github_version() {
+    local repo="$1" repo_regex tag="" headers=""
+    repo_regex=${repo//\//\\/}
     tag=$(curl -fsSL --connect-timeout 10 --max-time 30 \
         -H 'Accept: application/vnd.github+json' \
         -H 'X-GitHub-Api-Version: 2022-11-28' \
-        https://api.github.com/repos/hxzl666/singbox-rust/releases/latest 2>/dev/null \
+        "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
         | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')
     if [[ -z "$tag" ]]; then
         headers=$(curl -sSI --connect-timeout 10 --max-time 30 --max-redirs 0 \
-            https://github.com/hxzl666/singbox-rust/releases/latest 2>/dev/null)
-        tag=$(printf '%s\n' "$headers" | sed -nE 's#^[Ll]ocation: https://github\.com/hxzl666/singbox-rust/releases/tag/v?([^[:space:]/]+).*#\1#p' | tail -n1 | tr -d '\r')
+            "https://github.com/${repo}/releases/latest" 2>/dev/null)
+        tag=$(printf '%s\n' "$headers" | sed -nE 's#^[Ll]ocation: https://github\.com/'"$repo_regex"'/releases/tag/v?([^[:space:]/]+).*#\1#p' | tail -n1 | tr -d '\r')
     fi
     tag=${tag#v}
     if [[ ! "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -407,7 +408,7 @@ resolve_latest_singbox_version() {
     printf '%s\n' "$tag"
 }
 
-compare_singbox_versions() {
+compare_github_versions() {
     awk -F. -v a="$1" -v b="$2" 'BEGIN { split(a, x, "."); split(b, y, "."); for (i=1; i<=3; i++) { if ((x[i]+0) < (y[i]+0)) { print -1; exit } if ((x[i]+0) > (y[i]+0)) { print 1; exit } } print 0 }'
 }
 
@@ -418,7 +419,7 @@ download_singbox_core() {
     ensure_alpine_compatibility
 
     local sb_ver rust_arch asset sums_url base tmp_d backup_dir staged_bin expected actual current_ver comparison
-    if ! sb_ver=$(resolve_latest_singbox_version); then
+    if ! sb_ver=$(resolve_latest_github_version "hxzl666/singbox-rust"); then
         if [[ -x "$WORKDIR/sing-box" ]] && "$WORKDIR/sing-box" version >/dev/null 2>&1; then
             red "[!] 无法查询 singbox-rust 最新 release；保留现有 Sing-box 核心，不下载固定旧版本。请检查网络后重试。"
             return 0
@@ -438,7 +439,7 @@ download_singbox_core() {
             red "[!] 无法识别已安装 Sing-box 核心版本；为避免降级，保留现有核心不变。"
             return 0
         fi
-        comparison=$(compare_singbox_versions "$current_ver" "$sb_ver")
+        comparison=$(compare_github_versions "$current_ver" "$sb_ver")
         if [[ "$comparison" -gt 0 ]]; then
             yellow "[*] 已安装版本 v${current_ver} 高于最新 release v${sb_ver}；为避免降级，跳过更新（force 参数不覆盖此规则）。"
         elif [[ "$comparison" -eq 0 && "$force" != "force" ]]; then
@@ -514,50 +515,104 @@ download_singbox_core() {
 }
 
 download_cloudflared_core() {
-    local cf_ver="0.1.1"
-    local arch=$(detect_arch)
-    local cf_arch asset tmp_d base expected actual staged_bin
-    case "$arch" in amd64) cf_arch="x86_64-unknown-linux-musl";; arm64) cf_arch="aarch64-unknown-linux-musl";; armv7) cf_arch="armv7-unknown-linux-musleabihf";; arm) cf_arch="arm-unknown-linux-musleabi";; *) cf_arch="x86_64-unknown-linux-musl";; esac
-    asset="cloudflared-rust-v${cf_ver}-${cf_arch}.tar.gz"
+    local force="${1:-}"
+    local cf_ver arch cf_arch asset tmp_d base expected actual staged_bin current_ver comparison need_download=0 backup_present=0
+    arch=$(detect_arch)
     mkdir -p /usr/local/bin
     ensure_alpine_compatibility
-    local _cf_cur=""
-    if [[ -x "/usr/local/bin/cloudflared" ]]; then _cf_cur=$(/usr/local/bin/cloudflared version 2>/dev/null | head -n1 | awk '{print $3}' | sed 's/^v//'); fi
-    if [[ "$_cf_cur" != "$cf_ver" ]]; then
-        yellow "[*] 正在下载 Cloudflared Rust 核心 v${cf_ver} (Linux-${cf_arch})..."
-        tmp_d=$(mktemp -d) || return 1
-        local prefixes=("https://github.com/hxzl666/cloudflared-rust/releases/download/v${cf_ver}" "https://ghproxy.net/https://github.com/hxzl666/cloudflared-rust/releases/download/v${cf_ver}")
-        local _cf_ok=0
-        for base in "${prefixes[@]}"; do
-            if ! curl -fsSL --connect-timeout 10 --max-time 60 "${base}/SHA256SUMS.txt" -o "$tmp_d/SHA256SUMS.txt" || ! curl -fsSL --connect-timeout 10 --max-time 120 "${base}/${asset}" -o "$tmp_d/${asset}"; then
-                yellow "[!] 当前源不可用，尝试备用源: $base"
-                continue
-            fi
-            expected=$(awk -v a="$asset" '$2 == a || $2 == "*" a {print $1; exit}' "$tmp_d/SHA256SUMS.txt")
-            actual=$(sha256sum "$tmp_d/${asset}" | awk '{print $1}')
-            if [[ -z "$expected" || "$expected" != "$actual" ]]; then
-                yellow "[!] ${base} SHA256 校验失败，尝试备用源"
-                continue
-            fi
-            mkdir -p "$tmp_d/extract"
-            tar -xzf "$tmp_d/${asset}" -C "$tmp_d/extract" || continue
-            staged_bin=$(find "$tmp_d/extract" -type f -name "cloudflared-rust" -print -quit)
-            [[ -n "$staged_bin" ]] || continue
-            install -m 0755 "$staged_bin" "/usr/local/bin/cloudflared.new" || continue
-            mv -f "/usr/local/bin/cloudflared.new" "/usr/local/bin/cloudflared"
-            _cf_ok=1
-            break
-        done
+
+    if ! cf_ver=$(resolve_latest_github_version "hxzl666/cloudflared-rust"); then
+        if [[ -x "/usr/local/bin/cloudflared" ]]; then
+            red "[!] 无法查询 cloudflared-rust 最新 release；保留现有 Cloudflared 核心，不降级或替换。请检查网络后重试。"
+            return 0
+        fi
+        red "[!] 无法查询 cloudflared-rust 最新 release，且没有可用的现有 Cloudflared 核心；中止安装。"
+        return 1
+    fi
+
+    case "$arch" in amd64) cf_arch="x86_64-unknown-linux-musl";; arm64) cf_arch="aarch64-unknown-linux-musl";; armv7) cf_arch="armv7-unknown-linux-musleabihf";; arm) cf_arch="arm-unknown-linux-musleabi";; *) cf_arch="x86_64-unknown-linux-musl";; esac
+    asset="cloudflared-rust-v${cf_ver}-${cf_arch}.tar.gz"
+    if [[ ! -x "/usr/local/bin/cloudflared" ]]; then
+        need_download=1
+    else
+        current_ver=$("/usr/local/bin/cloudflared" version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+        if [[ ! "$current_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            red "[!] 无法识别已安装 Cloudflared 核心版本；为避免降级，保留现有核心不变。"
+            return 0
+        fi
+        comparison=$(compare_github_versions "$current_ver" "$cf_ver")
+        if [[ "$comparison" -gt 0 ]]; then
+            yellow "[*] 已安装版本 v${current_ver} 高于最新 release v${cf_ver}；为避免降级，跳过更新（force 参数不覆盖此规则）。"
+        elif [[ "$comparison" -eq 0 && "$force" != "force" ]]; then
+            green "[+] Cloudflared Rust 核心已是最新版本 v${cf_ver}"
+        else
+            need_download=1
+        fi
+    fi
+
+    if [[ $need_download -ne 1 ]]; then
+        return 0
+    fi
+
+    yellow "[*] 正在下载/更新 Cloudflared Rust 核心 (版本: v${cf_ver}, 架构: Linux-${cf_arch})..."
+    tmp_d=$(mktemp -d) || return 1
+    local prefixes=("https://github.com/hxzl666/cloudflared-rust/releases/download/v${cf_ver}" "https://ghproxy.net/https://github.com/hxzl666/cloudflared-rust/releases/download/v${cf_ver}")
+    local verified=0
+    for base in "${prefixes[@]}"; do
+        if ! curl -fsSL --connect-timeout 10 --max-time 60 "${base}/SHA256SUMS.txt" -o "$tmp_d/SHA256SUMS.txt" || ! curl -fsSL --connect-timeout 10 --max-time 120 "${base}/${asset}" -o "$tmp_d/${asset}"; then
+            yellow "[!] 当前源不可用，尝试备用源: $base"
+            continue
+        fi
+        expected=$(awk -v a="$asset" '$2 == a || $2 == "*" a {print $1; exit}' "$tmp_d/SHA256SUMS.txt")
+        actual=$(sha256sum "$tmp_d/${asset}" | awk '{print $1}')
+        if [[ -z "$expected" || "$expected" != "$actual" ]]; then
+            yellow "[!] ${base} SHA256 校验失败，尝试备用源"
+            continue
+        fi
+        mkdir -p "$tmp_d/extract"
+        tar -xzf "$tmp_d/${asset}" -C "$tmp_d/extract" || continue
+        staged_bin=$(find "$tmp_d/extract" -type f -name "cloudflared-rust" -print -quit)
+        [[ -n "$staged_bin" ]] || continue
+        install -m 0755 "$staged_bin" "/usr/local/bin/cloudflared.new" || continue
+        verified=1
+        break
+    done
+    if [[ "$verified" != "1" ]]; then
+        rm -f /usr/local/bin/cloudflared.new
         rm -rf "$tmp_d"
-        if [[ "$_cf_ok" != "1" ]]; then
+        red "[!] Cloudflared Rust 核心下载或 SHA256 校验失败，未安装"
+        return 1
+    fi
+
+    if [[ -f "/usr/local/bin/cloudflared" ]]; then
+        if ! cp -p "/usr/local/bin/cloudflared" "/usr/local/bin/cloudflared.bak"; then
             rm -f /usr/local/bin/cloudflared.new
-            red "[!] Cloudflared Rust 核心下载或 SHA256 校验失败，未安装"
+            rm -rf "$tmp_d"
+            red "[!] 备份现有 Cloudflared 核心失败，未替换"
             return 1
         fi
-        green "[+] Cloudflared Rust 核心安装完成: /usr/local/bin/cloudflared ($( /usr/local/bin/cloudflared version 2>/dev/null | head -n1))"
-    else
-        green "[+] Cloudflared Rust 核心已就绪 (v${cf_ver})"
+        backup_present=1
     fi
+    if ! mv -f "/usr/local/bin/cloudflared.new" "/usr/local/bin/cloudflared"; then
+        rm -f /usr/local/bin/cloudflared.new
+        rm -rf "$tmp_d"
+        red "[!] 无法原子替换 Cloudflared 核心"
+        return 1
+    fi
+    actual=$("/usr/local/bin/cloudflared" version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+    if [[ ! -x "/usr/local/bin/cloudflared" || "$actual" != "$cf_ver" ]]; then
+        red "[!] 新 Cloudflared 核心版本校验失败，正在回滚"
+        if [[ "$backup_present" == "1" ]]; then
+            cp -p "/usr/local/bin/cloudflared.bak" "/usr/local/bin/cloudflared"
+        else
+            rm -f /usr/local/bin/cloudflared
+        fi
+        rm -rf "$tmp_d"
+        return 1
+    fi
+    rm -rf "$tmp_d"
+    green "[+] Cloudflared Rust 核心安装完成: /usr/local/bin/cloudflared ($( /usr/local/bin/cloudflared version 2>/dev/null | head -n1))"
+    return 0
 }
 
 download_psiphon_core() {

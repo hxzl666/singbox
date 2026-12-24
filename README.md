@@ -16,7 +16,7 @@
 
 ## Cloudflare Argo
 
-Argo 隧道使用 [hxzl666/cloudflared-rust](https://github.com/hxzl666/cloudflared-rust) v0.1.1。下载资产同样先比对对应 release 的 `SHA256SUMS.txt`；校验通过才安装。
+Argo 隧道使用 [hxzl666/cloudflared-rust](https://github.com/hxzl666/cloudflared-rust)，安装/更新时自动跟随该仓库的最新 release，永不降级；已装版本高于最新 release 时（包括 force 更新）保留现有核心。下载资产先比对对应 release 的 `SHA256SUMS.txt`，替换前备份旧核心，新核心版本校验失败时自动回滚。
 
 ## 安装
 
