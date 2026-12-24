@@ -321,11 +321,26 @@ service_disable() {
     fi
 }
 
+# Legacy Mihomo migration cleanup only; keep group metadata and .ovpn files.
+migrate_legacy_mihomo() {
+    local svc name path
+    for svc in /etc/systemd/system/mihomo-*.service; do
+        [[ -f "$svc" ]] || continue
+        name=$(basename "$svc" .service)
+        systemctl disable --now "$name" >/dev/null 2>&1 || true
+        rm -f "$svc"
+    done
+    for path in /etc/s-box/mihomo_*; do
+        [[ -e "$path" ]] && rm -rf -- "$path"
+    done
+    rm -f /usr/local/bin/mihomo
+    systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
 # ==================== 依赖与核心自动安装 ====================
 install_system_dependencies() {
     log_info "正在检测系统基础依赖..."
     export DEBIAN_FRONTEND=noninteractive
-
     local need_install=0
     for cmd in curl wget jq openssl tar git net-tools unzip qrencode; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -379,65 +394,77 @@ download_singbox_core() {
     mkdir -p "$WORKDIR"
     ensure_alpine_compatibility
 
-    local sb_ver="0.4.2"
-    local rust_arch
+    local sb_ver="0.4.3"
+    local rust_arch asset sums_url base tmp_d backup_dir staged_bin expected actual current_ver
     case "$arch" in amd64) rust_arch="x86_64-unknown-linux-musl";; arm64) rust_arch="aarch64-unknown-linux-musl";; armv7) rust_arch="armv7-unknown-linux-musleabihf";; arm) rust_arch="arm-unknown-linux-musleabi";; *) rust_arch="x86_64-unknown-linux-musl";; esac
+    asset="sing-box-v${sb_ver}-${rust_arch}.tar.gz"
     local need_download=0
     if [[ ! -x "$WORKDIR/sing-box" || "$force" == "force" ]]; then
         need_download=1
     else
-        # 检查当前核心版本，若低于 1.12.0 (不支持 AnyTLS) 则自动更新至最新版本
-        local current_ver
         current_ver=$("$WORKDIR/sing-box" version 2>/dev/null | head -n 1 | awk '{print $3}' | sed 's/^v//')
-        if [[ -n "$current_ver" ]]; then
-            local major minor
-            major=$(echo "$current_ver" | awk -F. '{print $1}')
-            minor=$(echo "$current_ver" | awk -F. '{print $2}')
-            if [[ "$current_ver" != "$sb_ver" ]]; then
-                yellow "[*] 检测到当前 Sing-box 核心版本 (v${current_ver}) 与目标版本 v${sb_ver} 不一致，正在自动升级/切换至 v${sb_ver} (singbox-rust 统一核心)..."
-                need_download=1
-            fi
-        else
-            need_download=1
-        fi
+        [[ "$current_ver" != "$sb_ver" ]] && need_download=1
     fi
 
     if [[ $need_download -eq 1 ]]; then
         yellow "[*] 正在下载/更新 Sing-box 核心 (版本: v${sb_ver}, 架构: Linux-${arch})..."
-        local sb_urls=(
-            "https://github.com/hxzl666/singbox-rust/releases/download/v${sb_ver}/sing-box-v${sb_ver}-${rust_arch}.tar.gz"
-            "https://ghproxy.net/https://github.com/hxzl666/singbox-rust/releases/download/v${sb_ver}/sing-box-v${sb_ver}-${rust_arch}.tar.gz"
-            "https://github.com/hxzl666/singbox-rust/releases/download/v${sb_ver}/sing-box-v${sb_ver}-${rust_arch}.tar.gz"
-        )
-        local tmp_d="/tmp/sb_bin_tmp"
-        mkdir -p "$tmp_d"
-        for url in "${sb_urls[@]}"; do
-            echo -e "${blue}--> 尝试下载源: ${url}${re}"
-            if curl -# -fSL --connect-timeout 10 --max-time 120 "$url" -o "$tmp_d/sb_pkg"; then
-                if [[ "$url" == *.tar.gz ]]; then
-                    echo -e "${blue}--> 正在解压核心文件...${re}"
-                    tar -xzf "$tmp_d/sb_pkg" -C "$tmp_d" 2>/dev/null
-                    local bpath=$(find "$tmp_d" -type f -name "sing-box" | head -n 1)
-                    [[ -n "$bpath" ]] && cp -f "$bpath" "$WORKDIR/sing-box"
-                else
-                    cp -f "$tmp_d/sb_pkg" "$WORKDIR/sing-box"
-                fi
-                [[ -f "$WORKDIR/sing-box" ]] && break
-            else
-                yellow "[!] 当前源下载失败，尝试备用下载源..."
+        tmp_d=$(mktemp -d) || return 1
+        trap 'rm -rf "$tmp_d"' RETURN
+        local prefixes=("https://github.com/hxzl666/singbox-rust/releases/download/v${sb_ver}" "https://ghproxy.net/https://github.com/hxzl666/singbox-rust/releases/download/v${sb_ver}")
+        local verified=0
+        for base in "${prefixes[@]}"; do
+            sums_url="${base}/SHA256SUMS.txt"
+            if ! curl -fsSL --connect-timeout 10 --max-time 60 "$sums_url" -o "$tmp_d/SHA256SUMS.txt" || ! curl -fsSL --connect-timeout 10 --max-time 120 "${base}/${asset}" -o "$tmp_d/${asset}"; then
+                yellow "[!] 下载源不可用，尝试备用源: $base"
+                continue
             fi
+            expected=$(awk -v a="$asset" '$2 == a || $2 == "*" a {print $1; exit}' "$tmp_d/SHA256SUMS.txt")
+            actual=$(sha256sum "$tmp_d/${asset}" | awk '{print $1}')
+            if [[ -z "$expected" || "$expected" != "$actual" ]]; then
+                yellow "[!] ${base} SHA256 校验失败，尝试备用源"
+                continue
+            fi
+            rm -rf "$tmp_d/extract" && mkdir "$tmp_d/extract"
+            tar -xzf "$tmp_d/${asset}" -C "$tmp_d/extract" || continue
+            staged_bin=$(find "$tmp_d/extract" -type f -name sing-box -print -quit)
+            [[ -n "$staged_bin" ]] || continue
+            verified=1
+            break
         done
-        rm -rf "$tmp_d"
-        chmod +x "$WORKDIR/sing-box" 2>/dev/null
+        if [[ $verified -ne 1 ]]; then
+            red "[!] Sing-box 下载或 SHA256 校验失败，未安装新核心"
+            trap - RETURN
+            rm -rf "$tmp_d"
+            return 1
+        fi
+
+            local backup_stamp
+            backup_stamp=$(date +%Y%m%d-%H%M%S-%N)
+            backup_dir="$WORKDIR/backups/${backup_stamp}"
+            mkdir -p "$backup_dir"
+            [[ -f "$WORKDIR/sing-box" ]] && cp -p "$WORKDIR/sing-box" "$backup_dir/sing-box"
+            [[ -f "$WORKDIR/sb.json" ]] && cp -p "$WORKDIR/sb.json" "$backup_dir/sb.json"
+            chmod +x "$staged_bin"
+            install -m 0755 "$staged_bin" "$WORKDIR/sing-box.new" || { rm -rf "$tmp_d"; trap - RETURN; return 1; }
+            mv -f "$WORKDIR/sing-box.new" "$WORKDIR/sing-box"
+            local verify_ok=1
+            "$WORKDIR/sing-box" version 2>/dev/null | grep -q "${sb_ver}" || verify_ok=0
+            if [[ -f "$WORKDIR/sb.json" ]] && ! "$WORKDIR/sing-box" check -c "$WORKDIR/sb.json" >/dev/null 2>&1; then verify_ok=0; fi
+            if [[ $verify_ok -ne 1 ]]; then
+                red "[!] 新核心版本/配置校验失败，正在回滚"
+                if [[ -f "$backup_dir/sing-box" ]]; then cp -p "$backup_dir/sing-box" "$WORKDIR/sing-box"; else rm -f "$WORKDIR/sing-box"; fi
+                [[ -f "$backup_dir/sb.json" ]] && cp -p "$backup_dir/sb.json" "$WORKDIR/sb.json"
+                trap - RETURN
+                rm -rf "$tmp_d"
+                return 1
+            fi
+            trap - RETURN
+            rm -rf "$tmp_d"
     fi
 
-    # 验证是否可执行，在 Alpine 下若执行失败则再次尝试修复兼容层
-    if [[ -f "$WORKDIR/sing-box" ]] && ! "$WORKDIR/sing-box" version >/dev/null 2>&1; then
-        ensure_alpine_compatibility
-    fi
-
+    if [[ -f "$WORKDIR/sing-box" ]] && ! "$WORKDIR/sing-box" version >/dev/null 2>&1; then ensure_alpine_compatibility; fi
     if [[ ! -x "$WORKDIR/sing-box" ]] || ! "$WORKDIR/sing-box" version >/dev/null 2>&1; then
-        red "[!] Sing-box 核心程序下载失败或在当前系统架构下无法执行，请检查 VPS 网络与 libc 兼容层！"
+        red "[!] Sing-box 核心程序下载失败或无法执行"
         return 1
     fi
     green "[+] Sing-box 核心就绪: $WORKDIR/sing-box ($("$WORKDIR/sing-box" version 2>/dev/null | head -n1))"
@@ -447,46 +474,45 @@ download_singbox_core() {
 download_cloudflared_core() {
     local cf_ver="0.1.1"
     local arch=$(detect_arch)
-    local cf_arch
+    local cf_arch asset tmp_d base expected actual staged_bin
     case "$arch" in amd64) cf_arch="x86_64-unknown-linux-musl";; arm64) cf_arch="aarch64-unknown-linux-musl";; armv7) cf_arch="armv7-unknown-linux-musleabihf";; arm) cf_arch="arm-unknown-linux-musleabi";; *) cf_arch="x86_64-unknown-linux-musl";; esac
+    asset="cloudflared-rust-v${cf_ver}-${cf_arch}.tar.gz"
     mkdir -p /usr/local/bin
     ensure_alpine_compatibility
     local _cf_cur=""
-    if [[ -x "/usr/local/bin/cloudflared" ]]; then
-        _cf_cur=$(/usr/local/bin/cloudflared version 2>/dev/null | head -n1 | awk '{print $3}' | sed 's/^v//')
-    fi
+    if [[ -x "/usr/local/bin/cloudflared" ]]; then _cf_cur=$(/usr/local/bin/cloudflared version 2>/dev/null | head -n1 | awk '{print $3}' | sed 's/^v//'); fi
     if [[ "$_cf_cur" != "$cf_ver" ]]; then
         yellow "[*] 正在下载 Cloudflared Rust 核心 v${cf_ver} (Linux-${cf_arch})..."
-        local cf_urls=(
-            "https://github.com/hxzl666/cloudflared-rust/releases/download/v${cf_ver}/cloudflared-rust-v${cf_ver}-${cf_arch}.tar.gz"
-            "https://ghproxy.net/https://github.com/hxzl666/cloudflared-rust/releases/download/v${cf_ver}/cloudflared-rust-v${cf_ver}-${cf_arch}.tar.gz"
-        )
-        local _cf_tmp="/tmp/cf_bin_tmp"
-        mkdir -p "$_cf_tmp"
+        tmp_d=$(mktemp -d) || return 1
+        local prefixes=("https://github.com/hxzl666/cloudflared-rust/releases/download/v${cf_ver}" "https://ghproxy.net/https://github.com/hxzl666/cloudflared-rust/releases/download/v${cf_ver}")
         local _cf_ok=0
-        for url in "${cf_urls[@]}"; do
-            echo -e "${blue}--> 尝试下载源: ${url}${re}"
-            if curl -# -fSL --connect-timeout 10 --max-time 120 "$url" -o "$_cf_tmp/cf_pkg.tgz"; then
-                tar -xzf "$_cf_tmp/cf_pkg.tgz" -C "$_cf_tmp" 2>/dev/null
-                local _cf_bin
-                _cf_bin=$(find "$_cf_tmp" -type f -name "cloudflared-rust" | head -n 1)
-                if [[ -n "$_cf_bin" && -f "$_cf_bin" ]]; then
-                    cp -f "$_cf_bin" "/usr/local/bin/cloudflared"
-                    chmod +x "/usr/local/bin/cloudflared"
-                    _cf_ok=1
-                    green "[+] Cloudflared Rust 核心安装完成: /usr/local/bin/cloudflared ($( /usr/local/bin/cloudflared version 2>/dev/null | head -n1))"
-                    break
-                fi
-            else
-                yellow "[!] 当前源下载失败，尝试备用源..."
+        for base in "${prefixes[@]}"; do
+            if ! curl -fsSL --connect-timeout 10 --max-time 60 "${base}/SHA256SUMS.txt" -o "$tmp_d/SHA256SUMS.txt" || ! curl -fsSL --connect-timeout 10 --max-time 120 "${base}/${asset}" -o "$tmp_d/${asset}"; then
+                yellow "[!] 当前源不可用，尝试备用源: $base"
+                continue
             fi
+            expected=$(awk -v a="$asset" '$2 == a || $2 == "*" a {print $1; exit}' "$tmp_d/SHA256SUMS.txt")
+            actual=$(sha256sum "$tmp_d/${asset}" | awk '{print $1}')
+            if [[ -z "$expected" || "$expected" != "$actual" ]]; then
+                yellow "[!] ${base} SHA256 校验失败，尝试备用源"
+                continue
+            fi
+            mkdir -p "$tmp_d/extract"
+            tar -xzf "$tmp_d/${asset}" -C "$tmp_d/extract" || continue
+            staged_bin=$(find "$tmp_d/extract" -type f -name "cloudflared-rust" -print -quit)
+            [[ -n "$staged_bin" ]] || continue
+            install -m 0755 "$staged_bin" "/usr/local/bin/cloudflared.new" || continue
+            mv -f "/usr/local/bin/cloudflared.new" "/usr/local/bin/cloudflared"
+            _cf_ok=1
+            break
         done
-        find "$_cf_tmp" -type f -delete 2>/dev/null || true
-        rmdir "$_cf_tmp" 2>/dev/null || true
+        rm -rf "$tmp_d"
         if [[ "$_cf_ok" != "1" ]]; then
-            red "[!] Cloudflared Rust 核心下载失败"
+            rm -f /usr/local/bin/cloudflared.new
+            red "[!] Cloudflared Rust 核心下载或 SHA256 校验失败，未安装"
             return 1
         fi
+        green "[+] Cloudflared Rust 核心安装完成: /usr/local/bin/cloudflared ($( /usr/local/bin/cloudflared version 2>/dev/null | head -n1))"
     else
         green "[+] Cloudflared Rust 核心已就绪 (v${cf_ver})"
     fi
@@ -512,7 +538,8 @@ start_psiphon_instance() {
 
 
 stop_psiphon_instance() {
-    pkill -9 -f "psiphon-tunnel-core.*psiphon_instances/${1^^}" 2>/dev/null || true
+    local cc="${1^^}"
+    sync_psiphon_instance_to_singbox "$cc" >/dev/null 2>&1 || true
     return 0
 }
 
@@ -1420,7 +1447,9 @@ start_main_psiphon() {
 
 
 stop_main_psiphon() {
-    pkill -9 -f "psiphon-tunnel-core" 2>/dev/null || true
+    echo "false" > "$WORKDIR/psiphon_main_enabled.txt"
+    apply_main_node_outbound >/dev/null 2>&1 || true
+    apply_changes >/dev/null 2>&1 || true
     return 0
 }
 
@@ -1576,6 +1605,11 @@ cleanup_orphan_secondary_nodes() {
         [[ -n "$tag" ]] || continue
         valid_tags+=("${tag}" "${tag}-out" "outbound-${tag}" "${tag}_out")
         valid_inbounds+=("hy2-${tag}-in" "tuic-${tag}-in" "vless-${tag}-in")
+        local group_json="${PROXY_GROUPS_DIR}/${tag}/outbound.json"
+        if [[ -f "$group_json" ]] && jq -e . "$group_json" >/dev/null 2>&1; then
+            mapfile -t _member_tags < <(jq -r '._members[]?.tag, ._members[]?.outbounds[]?' "$group_json" 2>/dev/null | sort -u)
+            valid_tags+=("${_member_tags[@]}")
+        fi
     done
     local tmp_clean=$(mktemp)
     if jq --argjson valids "$(printf '%s\n' "${valid_tags[@]}" | jq -R . | jq -s .)" --argjson valid_inbounds "$(printf '%s\n' "${valid_inbounds[@]}" | jq -R . | jq -s .)" '
@@ -1965,6 +1999,7 @@ sync_proxy_group_to_singbox() {
       --arg listen_addr "${LISTEN_ADDR:-"::"}" \
       '
       .outbounds = (([.outbounds[] | select(.tag != $out_tag)] | map(select(.tag as $t | [($ob_file[0]._members[]?.tag)] | index($t) | not))) + [($ob_file[0]._members[]?)] + [($ob_file[0] | del(._members) + {"tag": $out_tag})]) |
+    .route.rules = [.route.rules[] | select((.outbound // "") != $out_tag and ((.outbound // "") | startswith($out_tag + "-" ) | not))] |
 
       .inbounds = [.inbounds[] | select(
         .tag != ("hy2-" + $group_tag + "-in") and
@@ -4234,598 +4269,196 @@ generate_proxy_group_links() {
 
 
 
-# ==================== OpenVPN 用户态 (Mihomo) 出站模块 (纯 Bash 零 Python 依赖版) ====================
+# ==================== OpenVPN 原生出站节点池模块 ====================
 
-ensure_mihomo_installed() {
-    if [[ -x /usr/local/bin/mihomo ]] && /usr/local/bin/mihomo -v >/dev/null 2>&1; then
-        return 0
+# Parse one .ovpn source into a native singbox-rust OpenVPN outbound JSON object.
+parse_single_ovpn_to_json() {
+    local ovpn_source="$1" node_name="$2" txt=""
+    if [[ -f "$ovpn_source" ]]; then txt=$(tr -d '\r' < "$ovpn_source"); else txt=$(printf '%s' "$ovpn_source" | tr -d '\r'); fi
+    [[ -n "$txt" ]] || return 1
+    local remote proto cipher auth username="vpn" password="vpn" key_direction="1" server_name="" mtu="1400"
+    remote=$(awk '/^[ \t]*remote[ \t]+/{print $2, $3; exit}' <<< "$txt")
+    local server port
+    read -r server port <<< "$remote"
+    [[ -n "$server" && "$port" =~ ^[0-9]+$ ]] || return 1
+    proto=$(awk '/^[ \t]*proto[ \t]+/{print tolower($2); exit}' <<< "$txt")
+    proto="${proto:-udp}"
+    [[ "$proto" == udp* ]] && proto="udp"
+    [[ "$proto" == tcp* ]] && proto="tcp"
+    [[ "$proto" == tcp || "$proto" == udp ]] || return 1
+    cipher=$(awk '/^[ \t]*(cipher| data-ciphers)[ \t]+/{print $2; exit}' <<< "$txt")
+    auth=$(awk '/^[ \t]*auth[ \t]+/{print $2; exit}' <<< "$txt")
+    server_name=$(awk '/^[ \t]*verify-x509-name[ \t]+/{print $2; exit} /^[ \t]*tls-server-name[ \t]+/{print $2; exit}' <<< "$txt")
+    mtu=$(awk '/^[ \t]*tun-mtu[ \t]+/{print $2; exit}' <<< "$txt"); mtu="${mtu:-1400}"
+    local ca cert key tls_auth tls_crypt auth_file source_dir ca_path cert_path key_path tls_auth_path tls_crypt_path
+    source_dir="$(dirname -- "$ovpn_source")"
+    ca=$(sed -n '/<ca>/,/<\/ca>/p' <<< "$txt" | sed '1d;$d')
+    cert=$(sed -n '/<cert>/,/<\/cert>/p' <<< "$txt" | sed '1d;$d')
+    key=$(sed -n '/<key>/,/<\/key>/p' <<< "$txt" | sed '1d;$d')
+    tls_auth=$(sed -n '/<tls-auth>/,/<\/tls-auth>/p' <<< "$txt" | sed '1d;$d')
+    tls_crypt=$(sed -n '/<tls-crypt>/,/<\/tls-crypt>/p' <<< "$txt" | sed '1d;$d')
+    ca_path=$(awk '/^[ \t]*ca[ \t]+/{print $2; exit}' <<< "$txt")
+    cert_path=$(awk '/^[ \t]*cert[ \t]+/{print $2; exit}' <<< "$txt")
+    key_path=$(awk '/^[ \t]*key[ \t]+/{print $2; exit}' <<< "$txt")
+    tls_auth_path=$(awk '/^[ \t]*tls-auth[ \t]+/{print $2; exit}' <<< "$txt")
+    tls_crypt_path=$(awk '/^[ \t]*tls-crypt[ \t]+/{print $2; exit}' <<< "$txt")
+    [[ -n "$ca_path" && -f "$source_dir/$ca_path" ]] && ca_path="$source_dir/$ca_path"
+    [[ -n "$cert_path" && -f "$source_dir/$cert_path" ]] && cert_path="$source_dir/$cert_path"
+    [[ -n "$key_path" && -f "$source_dir/$key_path" ]] && key_path="$source_dir/$key_path"
+    [[ -n "$tls_auth_path" && -f "$source_dir/$tls_auth_path" ]] && tls_auth_path="$source_dir/$tls_auth_path"
+    [[ -n "$tls_crypt_path" && -f "$source_dir/$tls_crypt_path" ]] && tls_crypt_path="$source_dir/$tls_crypt_path"
+    key_direction=$(awk '/^[ \t]*key-direction[ \t]+/{print $2; exit}' <<< "$txt"); key_direction="${key_direction:-1}"
+    auth_file=$(awk '/^[ \t]*auth-user-pass([ \t]+[^ \t]+)?[ \t]*$/{print $2; exit}' <<< "$txt")
+    if [[ -n "$auth_file" && -f "$source_dir/$auth_file" ]]; then
+        IFS= read -r username < "$source_dir/$auth_file" || true
+        password=$(sed -n '2p' "$source_dir/$auth_file" | tr -d '\r')
     fi
-    cyan "[*] 正在安装/更新 Mihomo 内核 (用户态免 TUN OpenVPN 运行环境)..."
-    local arch=$(uname -m)
-    local m_arch=""
-    case "$arch" in
-        x86_64|amd64) m_arch="linux-amd64" ;;
-        aarch64|arm64) m_arch="linux-arm64" ;;
-        armv7*|armhf)  m_arch="linux-armv7" ;;
-        *) red "[!] 不支持的系统架构: $arch"; return 1 ;;
-    esac
-
-    local dl_url="https://github.com/MetaCubeX/mihomo/releases/download/v1.19.30/mihomo-${m_arch}-v1.19.30.gz"
-    local tmp_gz="/tmp/mihomo_${m_arch}.gz"
-    rm -f "$tmp_gz" /tmp/mihomo_bin
-
-    if ! curl -fsSL -o "$tmp_gz" "$dl_url" 2>/dev/null; then
-        yellow "[*] 尝试从镜像加速源拉取 Mihomo..."
-        curl -fsSL -o "$tmp_gz" "https://ghfast.top/${dl_url}" 2>/dev/null || \
-        curl -fsSL -o "$tmp_gz" "https://mirror.ghproxy.com/${dl_url}" 2>/dev/null
-    fi
-
-    if [[ ! -s "$tmp_gz" ]]; then
-        red "[!] 下载 Mihomo 失败，请检查网络连接！"
-        return 1
-    fi
-
-    gzip -d -f "$tmp_gz"
-    local raw_bin="${tmp_gz%.gz}"
-    if [[ -f "$raw_bin" ]]; then
-        mv -f "$raw_bin" /usr/local/bin/mihomo
-        chmod +x /usr/local/bin/mihomo
-    fi
-
-    if [[ -x /usr/local/bin/mihomo ]] && /usr/local/bin/mihomo -v >/dev/null 2>&1; then
-        green "[✓] Mihomo 安装就绪: $(/usr/local/bin/mihomo -v | head -1)"
-        return 0
-    else
-        red "[!] Mihomo 二进制执行测试失败！"
-        return 1
-    fi
-}
-
-
-
-
-
-
-
-# 辅助函数: 纯 Bash 解析单个 .ovpn 文本并生成中间 YAML 片段 (供 Mihomo 节点池)
-parse_single_ovpn_to_yaml() {
-    local ovpn_source="$1"
-    local node_name="$2"
-    local txt=""
-    if [[ -f "$ovpn_source" ]]; then
-        txt=$(cat "$ovpn_source" 2>/dev/null | tr -d '\r')
-    else
-        txt=$(printf '%s' "$ovpn_source" | tr -d '\r')
-    fi
-    [[ -z "$txt" ]] && return 1
-
-    local proto=$(echo "$txt" | awk '/^[ \t]*proto[ \t]+/{print tolower($2); exit}')
-    proto="${proto:-tcp}"
-
-    local srv_port=$(echo "$txt" | awk '/^[ \t]*remote[ \t]+/{print $2, $3; exit}')
-    local srv=$(echo "$srv_port" | awk '{print $1}')
-    local port=$(echo "$srv_port" | awk '{print $2}')
-    [[ -z "$srv" || -z "$port" ]] && return 1
-
-    local cipher=$(echo "$txt" | awk '/^[ \t]*cipher[ \t]+/{print $2; exit}')
-    local auth=$(echo "$txt" | awk '/^[ \t]*auth[ \t]+/{print $2; exit}')
-
-    echo "  - name: \"${node_name}\""
-    echo "    type: openvpn"
-    echo "    server: \"${srv}\""
-    echo "    port: ${port}"
-    echo "    proto: ${proto}"
-    echo "    username: \"vpn\""
-    echo "    password: \"vpn\""
-    echo "    cipher: \"${cipher:-AES-128-CBC}\""
-    echo "    auth: \"${auth:-SHA1}\""
-    echo "    remote-dns-resolve: true"
-
-    local ca_block=$(echo "$txt" | sed -n '/<ca>/,/<\/ca>/p' | grep -v '<.*ca>' | sed 's/^[ \t]*//;s/[ \t]*$//' | grep -v '^$')
-    local cert_block=$(echo "$txt" | sed -n '/<cert>/,/<\/cert>/p' | grep -v '<.*cert>' | sed 's/^[ \t]*//;s/[ \t]*$//' | grep -v '^$')
-    local key_block=$(echo "$txt" | sed -n '/<key>/,/<\/key>/p' | grep -v '<.*key>' | sed 's/^[ \t]*//;s/[ \t]*$//' | grep -v '^$')
-
-    if [[ -n "$ca_block" ]]; then
-        echo "    ca: |-"
-        echo "$ca_block" | sed 's/^/      /'
-    fi
-    if [[ -n "$cert_block" ]]; then
-        echo "    cert: |-"
-        echo "$cert_block" | sed 's/^/      /'
-    fi
-    if [[ -n "$key_block" ]]; then
-        echo "    key: |-"
-        echo "$key_block" | sed 's/^/      /'
-    fi
+    local ca_path_arg cert_path_arg key_path_arg tls_auth_path_arg tls_crypt_path_arg
+    jq -n --arg tag "$node_name" --arg server "$server" --argjson port "$port" \
+      --arg protocol "$proto" --arg cipher "${cipher:-AES-256-GCM}" --arg auth "${auth:-SHA256}" \
+      --arg username "$username" --arg password "$password" --arg ca "$ca" --arg cert "$cert" \
+      --arg key "$key" --arg tls_auth "$tls_auth" --arg tls_crypt "$tls_crypt" \
+      --arg ca_path "$ca_path" --arg cert_path "$cert_path" --arg key_path "$key_path" \
+      --arg tls_auth_path "$tls_auth_path" --arg tls_crypt_path "$tls_crypt_path" \
+      --arg key_direction "$key_direction" --arg server_name "$server_name" --argjson mtu "$mtu" \
+      '{type:"openvpn",tag:$tag,server:$server,server_port:$port,username:$username,password:$password,protocol:$protocol,cipher:$cipher,auth:$auth,mtu:$mtu} +
+       (if $ca != "" then {ca:$ca} else {} end) +
+       (if $cert != "" then {cert:$cert} else {} end) +
+       (if $key != "" then {key:$key} else {} end) +
+       (if $tls_auth != "" then {tls_auth:$tls_auth,key_direction:($key_direction|tonumber)} else {} end) +
+       (if $tls_crypt != "" then {tls_crypt:$tls_crypt} elif $tls_crypt_path != "" then {tls_crypt_path:$tls_crypt_path} else {} end) +
+       (if $tls_auth == "" and $tls_auth_path != "" then {tls_auth_path:$tls_auth_path,key_direction:($key_direction|tonumber)} else {} end) +
+       (if $ca == "" and $ca_path != "" then {ca_path:$ca_path} else {} end) +
+       (if $cert == "" and $cert_path != "" then {cert_path:$cert_path} else {} end) +
+       (if $key == "" and $key_path != "" then {key_path:$key_path} else {} end) +
+       (if $server_name != "" then {server_name:$server_name} else {} end)'
 }
 
 add_openvpn_egress_group() {
     init_proxy_groups_dir
-    echo
-    green "============================================================"
-    green "  添加 OpenVPN 出站节点池 (Mihomo 用户态免 TUN 运行)"
-    green "============================================================"
-    yellow "  特性: 纯用户态运行，无需 tun 虚拟网卡，完全不影响宿主机网络与 SSH"
-    yellow "        纯 Bash 脚本驱动，零 Python 依赖，适合任意小内存低配服务器"
-    yellow "        支持指定/自动归类国家（JP/KR/US等），每国独立组池自动故障转移"
-    yellow "        底层由 Mihomo 托管多节点 fallback，上游由 Sing-box 提供本地多协议入站"
-    green "============================================================"
-    echo
-
-    if ! ensure_mihomo_installed; then
-        red "[!] 环境准备失败，无法继续"
-        return 1
-    fi
-
-    echo
-    purple "请选择 OpenVPN 节点来源:"
-    echo "  1. 一键自动抓取 VPN Gate 免费家宽节点 (自动识别并指定/选择国家)"
-    echo "  2. 导入本地 .ovpn 配置文件或目录 (支持单文件或多节点目录)"
-    echo "  3. 手动粘贴 .ovpn 配置文本或 Base64"
-    reading "请选择 [1-3, 默认1]: " src_choice
-    [[ -z "$src_choice" ]] && src_choice="1"
-
-    # 数据暂存目录
-    local vg_tmp_dir=$(mktemp -d /tmp/vg_box_XXXXXX)
-    mkdir -p "$vg_tmp_dir/countries"
-    local -a available_ccs=()
-    local -a final_ccs=()
-
+    local tmp_dir
+    tmp_dir=$(mktemp -d) || return 1
+    trap 'rm -rf "$tmp_dir"' RETURN
+    declare -A cc_sources=()
+    local src_choice
+    echo "1. VPN Gate 自动抓取并按国家分类"
+    echo "2. 导入本地 .ovpn 文件或目录"
+    echo "3. 粘贴 .ovpn 文本或 Base64"
+    reading "请选择 [1-3]: " src_choice
     case "$src_choice" in
         1)
-            yellow "[*] 正在从 VPN Gate 抓取最新真实家宽节点清单并自动归类国家 (纯 Bash 处理)..."
-            local raw_csv
-            raw_csv=$(curl -fsSL --max-time 15 "http://www.vpngate.net/api/iphone/" 2>/dev/null)
-            [[ -z "$raw_csv" ]] && raw_csv=$(curl -fsSL --max-time 15 "https://www.vpngate.net/api/iphone/" 2>/dev/null)
-
-            if [[ -z "$raw_csv" ]]; then
-                red "[!] 无法连接 VPN Gate 官方节点清单接口，请检查服务器海外网络！"
-                rm -rf "$vg_tmp_dir"
-                return 1
-            fi
-
-            # 1. 过滤并按速度排序 (纯 Bash + sort)
-            while IFS= read -r line || [[ -n "$line" ]]; do
-                line=$(echo "$line" | tr -d '\r')
-                [[ -z "$line" || "$line" == "#"* || "$line" == "*"* ]] && continue
-
-                local b64="${line##*,}"
-                local h_name ip score ping speed c_long c_short rest
-                IFS=',' read -r h_name ip score ping speed c_long c_short rest <<< "$line"
-
-                # 排除官方机房
-                [[ "$h_name" == public-vpn* || "$ip" == 219.100.37.* ]] && continue
-                [[ -z "$b64" || ${#b64} -lt 100 ]] && continue
-
-                local cc="${c_short^^}"
-                [[ ${#cc} -ne 2 ]] && cc="XX"
-                [[ ! "$speed" =~ ^[0-9]+$ ]] && speed=0
-
-                echo -e "${speed}\t${cc}\t${b64}" >> "$vg_tmp_dir/candidates.tsv"
-            done <<< "$raw_csv"
-
-            if [[ ! -s "$vg_tmp_dir/candidates.tsv" ]]; then
-                red "[!] 未发现可用的真实家庭宽带节点"
-                rm -rf "$vg_tmp_dir"
-                return 1
-            fi
-
-            sort -t$'\t' -k1,1nr "$vg_tmp_dir/candidates.tsv" > "$vg_tmp_dir/sorted.tsv"
-
-            # 2. 挑选 TCP 节点写入对应国家文件 (每国最多取 15 个最快节点)
-            while IFS=$'\t' read -r speed cc b64; do
-                local ovpn_txt
-                ovpn_txt=$(echo "$b64" | base64 -d 2>/dev/null | tr -d '\r' || true)
-                [[ -z "$ovpn_txt" ]] && continue
-
-                local proto
-                proto=$(echo "$ovpn_txt" | awk '/^[ \t]*proto[ \t]+/{print tolower($2); exit}')
-                [[ "${proto:-tcp}" != "tcp" ]] && continue
-
-                local remote_line
-                remote_line=$(echo "$ovpn_txt" | awk '/^[ \t]*remote[ \t]+/{print $2, $3; exit}')
-                [[ -z "$remote_line" ]] && continue
-
-                local srv=$(echo "$remote_line" | awk '{print $1}')
-                local port=$(echo "$remote_line" | awk '{print $2}')
-                [[ -z "$srv" || -z "$port" ]] && continue
-
-                local cc_file="$vg_tmp_dir/countries/${cc}.txt"
-                if [[ -f "$cc_file" && $(wc -l < "$cc_file") -ge 15 ]]; then
-                    continue
-                fi
-
-                echo "$b64" >> "$cc_file"
-            done < "$vg_tmp_dir/sorted.tsv"
-
-            # 统计提取出的国家列表
-            for f in "$vg_tmp_dir/countries"/*.txt; do
-                [[ -f "$f" ]] || continue
-                available_ccs+=("$(basename "$f" .txt)")
-            done
-
-            if [[ ${#available_ccs[@]} -eq 0 ]]; then
-                red "[!] 未能解析出任何可用的 TCP 家宽节点"
-                rm -rf "$vg_tmp_dir"
-                return 1
-            fi
-
-            # 按字母序排序国家代码
-            mapfile -t available_ccs < <(printf '%s\n' "${available_ccs[@]}" | sort)
-
-            echo "------------------------------------------------------------"
-            echo "  VPN Gate 当前可用家宽国家分类 (共 ${#available_ccs[@]} 个国家/地区):"
-            local ci=0
-            for cc_item in "${available_ccs[@]}"; do
-                ((ci++))
-                local c_name=$(get_country_name "$cc_item")
-                local c_count=$(wc -l < "$vg_tmp_dir/countries/${cc_item}.txt")
-                green "  [$ci] [$cc_item] ${c_name} (共 ${c_count} 个家宽节点)"
-            done
-            echo "------------------------------------------------------------"
-            echo "  支持: 单个序号 (如 1) | 国家代码 (如 JP 或 KR) | 多个 (如 1,2) | 范围 (如 1-3) | 全部 (a)"
-            reading "  请指定要添加的国家: " target_sel
-            [[ -z "$target_sel" ]] && target_sel="1"
-
-            local -a selected_ccs=()
-            if [[ "$target_sel" == "a" || "$target_sel" == "A" || "$target_sel" == "all" ]]; then
-                selected_ccs=("${available_ccs[@]}")
+            local csv line cc b64 speed ovpn_txt ovpn_path
+            csv=$(curl -fsSL --max-time 20 https://www.vpngate.net/api/iphone/ 2>/dev/null) || return 1
+            while IFS= read -r line; do
+                [[ -z "$line" || "$line" == \#* || "$line" == \** ]] && continue
+                IFS=, read -r _host _ip _score _ping speed _long cc _rest <<< "$line"
+                cc="${cc^^}"
+                [[ "$cc" =~ ^[A-Z]{2}$ ]] || continue
+                b64="${line##*,}"
+                ovpn_txt=$(printf '%s' "$b64" | base64 -d 2>/dev/null | tr -d '\r')
+                [[ "$ovpn_txt" == *remote* ]] || continue
+                ovpn_path="$tmp_dir/${cc}-$(printf '%06d' "$RANDOM").ovpn"
+                printf '%s' "$ovpn_txt" > "$ovpn_path"
+                printf '%s\t%s\n' "${speed:-0}" "$ovpn_path" >> "$tmp_dir/${cc}.list"
+            done <<< "$csv"
+            local available=() selected_tokens=() token n
+            for f in "$tmp_dir"/*.list; do [[ -s "$f" ]] && available+=("$(basename "$f" .list)"); done
+            [[ ${#available[@]} -gt 0 ]] || { red "未找到可解析的 VPN Gate 节点"; return 1; }
+            mapfile -t available < <(printf '%s\n' "${available[@]}" | sort)
+            printf '可用国家: %s\n' "${available[*]}"
+            reading "输入国家代码、序号、逗号列表/范围或 all: " selected
+            if [[ "${selected,,}" == all ]]; then
+                for cc in "${available[@]}"; do cc_sources[$cc]="$tmp_dir/$cc.list"; done
             else
-                local tok
-                local old_ifs="$IFS"; IFS=','
-                for tok in $target_sel; do
-                    tok=$(echo "$tok" | tr -d ' ')
-                    # 支持直接输入国家代码 (如 JP)
-                    local tok_upper="${tok^^}"
-                    local found_direct=false
-                    for acc in "${available_ccs[@]}"; do
-                        if [[ "$acc" == "$tok_upper" ]]; then
-                            selected_ccs+=("$acc")
-                            found_direct=true
-                            break
-                        fi
-                    done
-                    if [[ "$found_direct" == "true" ]]; then
-                        continue
-                    fi
-
-                    # 支持序号范围 (如 1-3)
-                    if [[ "$tok" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-                        local s="${BASH_REMATCH[1]}" e="${BASH_REMATCH[2]}"
-                        for ((idx_k=s; idx_k<=e; idx_k++)); do
-                            if [[ $idx_k -ge 1 && $idx_k -le ${#available_ccs[@]} ]]; then
-                                selected_ccs+=("${available_ccs[$((idx_k-1))]}")
-                            fi
+                IFS=',' read -r -a selected_tokens <<< "$selected"
+                for token in "${selected_tokens[@]}"; do
+                    token=$(echo "$token" | tr -d ' ')
+                    if [[ "$token" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+                        for ((n=${BASH_REMATCH[1]}; n<=${BASH_REMATCH[2]}; n++)); do
+                            if [[ $n -ge 1 && $n -le ${#available[@]} ]]; then cc="${available[$((n-1))]}"; cc_sources[$cc]="$tmp_dir/$cc.list"; fi
                         done
-                    elif [[ "$tok" =~ ^[0-9]+$ ]]; then
-                        if [[ $tok -ge 1 && $tok -le ${#available_ccs[@]} ]]; then
-                            selected_ccs+=("${available_ccs[$((tok-1))]}")
-                        fi
+                    elif [[ "$token" =~ ^[0-9]+$ ]] && (( token >= 1 && token <= ${#available[@]} )); then
+                        cc="${available[$((token-1))]}"; cc_sources[$cc]="$tmp_dir/$cc.list"
+                    else
+                        cc="${token^^}"; [[ -f "$tmp_dir/$cc.list" ]] && cc_sources[$cc]="$tmp_dir/$cc.list"
                     fi
                 done
-                IFS="$old_ifs"
-            fi
-
-            for cc_it in "${selected_ccs[@]}"; do
-                if ! printf '%s\n' "${final_ccs[@]}" | grep -qx "$cc_it" 2>/dev/null; then
-                    final_ccs+=("$cc_it")
-                fi
-            done
-
-            if [[ ${#final_ccs[@]} -eq 0 ]]; then
-                red "[!] 未匹配到有效国家"
-                rm -rf "$vg_tmp_dir"
-                return 1
             fi
             ;;
-
         2)
-            reading "请输入本地 .ovpn 文件或目录的完整绝对路径: " local_path
-            reading "请指定该节点所属的国家代码 (如 JP, KR, US, 默认设为CUSTOM): " specified_cc
-            specified_cc="${specified_cc^^}"
-            [[ -z "$specified_cc" ]] && specified_cc="CUSTOM"
-
-            local tmp_cc_file="$vg_tmp_dir/countries/${specified_cc}.txt"
-            local node_idx=1
-            if [[ -d "$local_path" ]]; then
-                for f in "$local_path"/*.ovpn; do
-                    [[ -f "$f" ]] || continue
-                    local p_yaml=$(parse_single_ovpn_to_yaml "$f" "ovpn-${specified_cc}-${node_idx}")
-                    if [[ -n "$p_yaml" ]]; then
-                        echo "$p_yaml" >> "$tmp_cc_file.yaml"
-                        ((node_idx++))
-                    fi
-                done
-            elif [[ -f "$local_path" ]]; then
-                local p_yaml=$(parse_single_ovpn_to_yaml "$local_path" "ovpn-${specified_cc}-01")
-                if [[ -n "$p_yaml" ]]; then
-                    echo "$p_yaml" >> "$tmp_cc_file.yaml"
-                fi
-            else
-                red "[!] 文件或路径不存在: $local_path"
-                rm -rf "$vg_tmp_dir"
-                return 1
-            fi
-            if [[ ! -s "$tmp_cc_file.yaml" ]]; then
-                red "[!] 未解析到有效 OpenVPN 节点"
-                rm -rf "$vg_tmp_dir"
-                return 1
-            fi
-            final_ccs=("$specified_cc")
+            reading "请输入 .ovpn 文件或目录路径: " source_path
+            reading "国家代码 [CUSTOM]: " cc; cc="${cc^^}"; cc="${cc:-CUSTOM}"
+            local -a ovpn_files=()
+            if [[ -d "$source_path" ]]; then shopt -s nullglob; ovpn_files=("$source_path"/*.ovpn); shopt -u nullglob
+            elif [[ -f "$source_path" ]]; then ovpn_files+=("$source_path"); else red "路径不存在"; return 1; fi
+            [[ ${#ovpn_files[@]} -gt 0 ]] || { red "目录中没有 .ovpn 文件"; return 1; }
+            cc_sources[$cc]="$tmp_dir/import.list"
+            printf '0\t%s\n' "${ovpn_files[@]}" > "${cc_sources[$cc]}"
             ;;
-
         3)
-            echo "请粘贴 .ovpn 文件内容或 Base64 编码 (输入完成后按回车，再按 Ctrl+D 结束):"
-            local raw_input
-            raw_input=$(cat)
-            reading "请指定该节点所属的国家代码 (如 JP, KR, 默认设为CUSTOM): " specified_cc
-            specified_cc="${specified_cc^^}"
-            [[ -z "$specified_cc" ]] && specified_cc="CUSTOM"
-
-            if echo "$raw_input" | tr -d '\r\n ' | base64 -d >/tmp/ovpn_dec.txt 2>/dev/null && grep -q "remote " /tmp/ovpn_dec.txt; then
-                raw_input=$(cat /tmp/ovpn_dec.txt)
-                rm -f /tmp/ovpn_dec.txt
-            fi
-            local tmp_cc_file="$vg_tmp_dir/countries/${specified_cc}.txt"
-            local p_yaml=$(parse_single_ovpn_to_yaml "$raw_input" "ovpn-${specified_cc}-01")
-            if [[ -n "$p_yaml" ]]; then
-                echo "$p_yaml" >> "$tmp_cc_file.yaml"
-            fi
-            if [[ ! -s "$tmp_cc_file.yaml" ]]; then
-                red "[!] 解析失败，请检查 .ovpn 配置格式"
-                rm -rf "$vg_tmp_dir"
-                return 1
-            fi
-            final_ccs=("$specified_cc")
+            echo "粘贴配置或 Base64 后按 Ctrl+D："
+            local raw; raw=$(cat)
+            if [[ "$raw" != *remote* ]]; then raw=$(printf '%s' "$raw" | tr -d '\r\n ' | base64 -d 2>/dev/null) || return 1; fi
+            reading "国家代码 [CUSTOM]: " cc; cc="${cc^^}"; cc="${cc:-CUSTOM}"
+            cc_sources[$cc]="$tmp_dir/import.list"
+            printf '%s' "$raw" > "$tmp_dir/pasted.ovpn"
+            printf '0\t%s\n' "$tmp_dir/pasted.ovpn" > "${cc_sources[$cc]}"
             ;;
+        *) red "无效选项"; return 1 ;;
     esac
 
-    # 选择本地入站协议 (一次性选择，应用到本次新建的各国家组)
-    echo
-    purple "请为所选 OpenVPN 国家节点组选择本地入站协议 (用于客户端连接此国家出站):"
-    echo "  1. Hysteria2 入站"
-    echo "  2. TUIC v5 入站"
-    echo "  3. VLESS-Reality 入站"
-    echo "  4. 同时开启 Hy2 与 TUIC"
-    reading "请选择 [1-4, 默认4]: " proto_sel
-    [[ -z "$proto_sel" ]] && proto_sel="4"
-
-    local created_count=0
-    local -a current_created_tags=()
-
-    # 遍历每个指定的国家，分别创建独立节点池
-    for each_cc in "${final_ccs[@]}"; do
-        local c_cname=$(get_country_name "$each_cc")
-        local group_remark="OpenVPN-${each_cc}-${c_cname}"
-        echo
-        yellow "============================================================"
-        yellow " [*] 正在部署国家出站组: [$each_cc] ${c_cname} ..."
-        yellow "============================================================"
-
-        local parsed_proxies_file=$(mktemp)
-        local proxy_names=()
-
-        if [[ "$src_choice" == "1" ]]; then
-            # 纯 Bash 提取该国前 15 个节点生成 YAML
-            local c_source_file="$vg_tmp_dir/countries/${each_cc}.txt"
-            local c_idx=0
-            while IFS= read -r node_b64 || [[ -n "$node_b64" ]]; do
-                ((c_idx++))
-                local node_txt
-                node_txt=$(echo "$node_b64" | base64 -d 2>/dev/null | tr -d '\r' || true)
-                [[ -z "$node_txt" ]] && continue
-
-                local srv_port=$(echo "$node_txt" | awk '/^[ \t]*remote[ \t]+/{print $2, $3; exit}')
-                local srv=$(echo "$srv_port" | awk '{print $1}')
-                local port=$(echo "$srv_port" | awk '{print $2}')
-                local cipher=$(echo "$node_txt" | awk '/^[ \t]*cipher[ \t]+/{print $2; exit}')
-                local auth=$(echo "$node_txt" | awk '/^[ \t]*auth[ \t]+/{print $2; exit}')
-                local cur_name="ovpn-${each_cc}-$(printf '%02d' $c_idx)"
-                proxy_names+=("$cur_name")
-
-                echo "  - name: \"${cur_name}\"" >> "$parsed_proxies_file"
-                echo "    type: openvpn" >> "$parsed_proxies_file"
-                echo "    server: \"${srv}\"" >> "$parsed_proxies_file"
-                echo "    port: ${port}" >> "$parsed_proxies_file"
-                echo "    proto: tcp" >> "$parsed_proxies_file"
-                echo "    username: \"vpn\"" >> "$parsed_proxies_file"
-                echo "    password: \"vpn\"" >> "$parsed_proxies_file"
-                echo "    cipher: \"${cipher:-AES-128-CBC}\"" >> "$parsed_proxies_file"
-                echo "    auth: \"${auth:-SHA1}\"" >> "$parsed_proxies_file"
-                echo "    remote-dns-resolve: true" >> "$parsed_proxies_file"
-
-                local ca_block=$(echo "$node_txt" | sed -n '/<ca>/,/<\/ca>/p' | grep -v '<.*ca>' | sed 's/^[ \t]*//;s/[ \t]*$//' | grep -v '^$')
-                local cert_block=$(echo "$node_txt" | sed -n '/<cert>/,/<\/cert>/p' | grep -v '<.*cert>' | sed 's/^[ \t]*//;s/[ \t]*$//' | grep -v '^$')
-                local key_block=$(echo "$node_txt" | sed -n '/<key>/,/<\/key>/p' | grep -v '<.*key>' | sed 's/^[ \t]*//;s/[ \t]*$//' | grep -v '^$')
-
-                if [[ -n "$ca_block" ]]; then
-                    echo "    ca: |-" >> "$parsed_proxies_file"
-                    echo "$ca_block" | sed 's/^/      /' >> "$parsed_proxies_file"
-                fi
-                if [[ -n "$cert_block" ]]; then
-                    echo "    cert: |-" >> "$parsed_proxies_file"
-                    echo "$cert_block" | sed 's/^/      /' >> "$parsed_proxies_file"
-                fi
-                if [[ -n "$key_block" ]]; then
-                    echo "    key: |-" >> "$parsed_proxies_file"
-                    echo "$key_block" | sed 's/^/      /' >> "$parsed_proxies_file"
-                fi
-            done < "$c_source_file"
-        else
-            cp -f "$vg_tmp_dir/countries/${each_cc}.txt.yaml" "$parsed_proxies_file"
-            mapfile -t proxy_names < <(grep 'name: "' "$parsed_proxies_file" | sed 's/.*name: "\([^"]*\)".*/\1/')
-        fi
-
-        if [[ ${#proxy_names[@]} -eq 0 || ! -s "$parsed_proxies_file" ]]; then
-            red "[!] 国家 [$each_cc] 未能生成有效节点，跳过"
-            rm -f "$parsed_proxies_file"
-            continue
-        fi
-
-        green "[✓] 国家 [$each_cc] 成功装载 ${#proxy_names[@]} 个 OpenVPN 节点！"
-
-        # 分配组 Tag
-        local group_tag="proxy-$(( $(get_all_proxy_groups | wc -l) + 1 ))"
-        while proxy_group_exists "$group_tag"; do
-            group_tag="proxy-$((RANDOM % 1000 + 1))"
-        done
-        local out_tag="${group_tag}-out"
-
-        # 端口分配 (支持 NAT VPS 用户精确自定义入站端口, 回车自动分配空闲端口)
-        local hy2_p="0" tuic_p="0" vless_p="0"
+    [[ ${#cc_sources[@]} -gt 0 ]] || { red "没有选中任何国家节点"; return 1; }
+    reading "启用本地入站协议 [1 Hy2 / 2 TUIC / 3 Reality / 4 Hy2+TUIC, 默认4]: " proto_sel
+    proto_sel="${proto_sel:-4}"
+    local created=0 cc_file node_json tag group_tag out_tag idx
+    for cc in "${!cc_sources[@]}"; do
+        cc_file="${cc_sources[$cc]}"
+        local members=() out_tags=() node_path
+        idx=0
+        if [[ "$src_choice" == 1 ]]; then sort -t$'\t' -k1,1nr "$cc_file" | head -n 15 | cut -f2- > "$tmp_dir/nodes"; else cut -f2- "$cc_file" > "$tmp_dir/nodes"; fi
+        while IFS= read -r node_path; do
+            [[ -f "$node_path" ]] || continue
+            ((idx+=1)); tag="ovpn-${cc,,}-$(printf '%02d' "$idx")"
+            node_json=$(parse_single_ovpn_to_json "$node_path" "$tag") || continue
+            members+=("$node_json"); out_tags+=("$tag")
+        done < "$tmp_dir/nodes"
+        [[ ${#members[@]} -gt 0 ]] || continue
+        group_tag="proxy-$(( $(get_all_proxy_groups | wc -l) + created + 1 ))"
+        while proxy_group_exists "$group_tag"; do group_tag="proxy-$((RANDOM % 10000 + 1))"; done
+        out_tag="${group_tag}-out"
+        local hy2_p=0 tuic_p=0 vless_p=0
         case "$proto_sel" in
-            1) read_valid_port "  [$group_remark] Hysteria2 入站端口 [回车自动]: " "$(get_free_port)" hy2_p ;;
-            2) read_valid_port "  [$group_remark] TUIC v5 入站端口 [回车自动]: " "$(get_free_port)" tuic_p ;;
-            3) read_valid_port "  [$group_remark] VLESS-Reality 入站端口 [回车自动]: " "$(get_free_port)" vless_p ;;
-            *) read_valid_port "  [$group_remark] Hysteria2 入站端口 [回车自动]: " "$(get_free_port)" hy2_p
-               read_valid_port "  [$group_remark] TUIC v5 入站端口 [回车自动]: " "$(get_free_port)" tuic_p ;;
+            1) read_valid_port "Hy2 入站端口: " "$(get_free_port)" hy2_p ;;
+            2) read_valid_port "TUIC 入站端口: " "$(get_free_port)" tuic_p ;;
+            3) read_valid_port "Reality 入站端口: " "$(get_free_port)" vless_p ;;
+            *) read_valid_port "Hy2 入站端口: " "$(get_free_port)" hy2_p; read_valid_port "TUIC 入站端口: " "$(get_free_port)" tuic_p ;;
         esac
-        local gdir="${PROXY_GROUPS_DIR}/${group_tag}"
+        local gdir="$PROXY_GROUPS_DIR/$group_tag"
         mkdir -p "$gdir"
-        echo "$group_remark" > "$gdir/remark.txt"
-        echo "openvpn-${each_cc}" > "$gdir/raw_url.txt"
-        echo "$each_cc" > "$gdir/country.txt"
-        echo "$hy2_p" > "$gdir/hy2_port.txt"
-        echo "$tuic_p" > "$gdir/tuic_port.txt"
-        echo "$vless_p" > "$gdir/vless_port.txt"
-        echo "true" > "$gdir/is_openvpn.txt"
-        local default_socks_p=$(get_free_port)
-        local socks_p="0"
-        read_valid_port "  [$group_remark] Mihomo 内部中转端口 [回车自动分配 $default_socks_p]: " "$default_socks_p" socks_p
-        yellow "[*] 已分配专属用户态内部中转端口: 127.0.0.1:${socks_p}"
-
-        # 生成 Mihomo 运行配置
-        local m_workdir="/etc/s-box/mihomo_${group_tag}"
-        mkdir -p "$m_workdir"
-        local m_cfg="${m_workdir}/config.yaml"
-
-        {
-            echo "mixed-port: ${socks_p}"
-            echo "allow-lan: false"
-            echo "bind-address: \"127.0.0.1\""
-            echo "mode: rule"
-            echo "log-level: info"
-            echo "ipv6: false"
-            echo ""
-            echo "proxies:"
-            cat "$parsed_proxies_file"
-            echo ""
-            echo "proxy-groups:"
-            echo "  - name: \"ovpn-${each_cc}-fallback\""
-            echo "    type: fallback"
-            echo "    url: https://www.gstatic.com/generate_204"
-            echo "    interval: 300"
-            echo "    proxies:"
-            for pn in "${proxy_names[@]}"; do
-                echo "      - \"${pn}\""
-            done
-            echo ""
-            echo "rules:"
-            echo "  - MATCH,ovpn-${each_cc}-fallback"
-        } > "$m_cfg"
-
-        rm -f "$parsed_proxies_file"
-
-        # 生成 systemd 守护服务
-        local svc_file="/etc/systemd/system/mihomo-${group_tag}.service"
-        cat > "$svc_file" << SVC_EOF
-[Unit]
-Description=Mihomo Userspace OpenVPN Pool [${each_cc}] (${group_tag})
-After=network.target
-
-[Service]
-Type=simple
-User=root
-ExecStart=/usr/local/bin/mihomo -d ${m_workdir}
-Restart=always
-RestartSec=3s
-LimitNOFILE=65535
-
-[Install]
-WantedBy=multi-user.target
-SVC_EOF
-
-        systemctl daemon-reload
-        systemctl enable --now "mihomo-${group_tag}.service" >/dev/null 2>&1
-        sleep 2
-
-        if ! systemctl is-active --quiet "mihomo-${group_tag}.service"; then
-            red "[!] 国家 [$each_cc] Mihomo 实例启动失败，跳过该组"
-            rm -f "$svc_file"
-            rm -rf "$m_workdir"
-            continue
-        fi
-
-        # 端口分配 (支持 NAT VPS 用户精确自定义入站端口，回车自动分配空闲端口)
-        local hy2_p="0" tuic_p="0" vless_p="0"
-        case "$proto_sel" in
-            1)
-                read_valid_port "  [$group_remark] Hysteria2 入站端口 [回车自动]: " "$(get_free_port)" hy2_p
-                ;;
-            2)
-                read_valid_port "  [$group_remark] TUIC v5 入站端口 [回车自动]: " "$(get_free_port)" tuic_p
-                ;;
-            3)
-                read_valid_port "  [$group_remark] VLESS-Reality 入站端口 [回车自动]: " "$(get_free_port)" vless_p
-                ;;
-            *)
-                read_valid_port "  [$group_remark] Hysteria2 入站端口 [回车自动]: " "$(get_free_port)" hy2_p
-                read_valid_port "  [$group_remark] TUIC v5 入站端口 [回车自动]: " "$(get_free_port)" tuic_p
-                ;;
-        esac
-
-        local gdir="${PROXY_GROUPS_DIR}/${group_tag}"
-        mkdir -p "$gdir"
-        echo "$group_remark" > "$gdir/remark.txt"
-        echo "openvpn-${each_cc}" > "$gdir/raw_url.txt"
-        echo "$each_cc" > "$gdir/country.txt"
-        echo "$hy2_p" > "$gdir/hy2_port.txt"
-        echo "$tuic_p" > "$gdir/tuic_port.txt"
-        echo "$vless_p" > "$gdir/vless_port.txt"
-        echo "$socks_p" > "$gdir/mihomo_port.txt"
-        echo "true" > "$gdir/is_openvpn.txt"
-
-        cat > "$gdir/outbound.json" << OB_EOF
-{
-  "type": "socks",
-  "tag": "${out_tag}",
-  "server": "127.0.0.1",
-  "server_port": ${socks_p},
-  "version": "5"
-}
-OB_EOF
-
+        echo "OpenVPN-${cc}-$(get_country_name "$cc")" > "$gdir/remark.txt"
+        echo "$cc" > "$gdir/country.txt"
+        echo "$hy2_p" > "$gdir/hy2_port.txt"; echo "$tuic_p" > "$gdir/tuic_port.txt"; echo "$vless_p" > "$gdir/vless_port.txt"
+        echo true > "$gdir/is_openvpn.txt"
+        printf '%s\n' "${members[@]}" | jq -s . > "$gdir/ovpn_nodes.json"
+        mkdir -p "$gdir/ovpn_sources"
+        : > "$gdir/ovpn_sources.txt"
+        while IFS= read -r node_path; do
+            [[ -f "$node_path" ]] || continue
+            local source_copy="$gdir/ovpn_sources/$(basename "$node_path")"
+            cp -f "$node_path" "$source_copy"
+            printf '%s\n' "$source_copy" >> "$gdir/ovpn_sources.txt"
+        done < "$tmp_dir/nodes"
+        jq -n --arg tag "$out_tag" --arg pool "${out_tag}-urltest" --argjson tags "$(printf '%s\n' "${out_tags[@]}" | jq -R . | jq -s .)" --slurpfile nodes "$gdir/ovpn_nodes.json" \
+          '{type:"selector",tag:$tag,outbounds:([$pool]+$tags),default:$pool,_members:($nodes[0]+[{type:"urltest",tag:$pool,outbounds:$tags,url:"https://www.gstatic.com/generate_204",interval:"5m",tolerance:50}])}' > "$gdir/outbound.json"
         if sync_proxy_group_to_singbox "$group_tag"; then
-            if ! grep -qx "$group_tag" "$PROXY_GROUPS_DIR/groups.txt" 2>/dev/null; then
-                echo "$group_tag" >> "$PROXY_GROUPS_DIR/groups.txt"
-            fi
-            ((created_count++))
-            current_created_tags+=("$group_tag")
-            green "[✓] 国家 [$each_cc] 出站组 [$group_remark] 添加成功！"
-        else
-            red "[!] 国家 [$each_cc] 同步 Sing-box 失败，回滚清理..."
-            systemctl disable --now "mihomo-${group_tag}.service" >/dev/null 2>&1 || true
-            rm -rf "$gdir"
-        fi
+            grep -qx "$group_tag" "$PROXY_GROUPS_DIR/groups.txt" 2>/dev/null || echo "$group_tag" >> "$PROXY_GROUPS_DIR/groups.txt"
+            ((created+=1))
+        else red "[$cc] 原生 OpenVPN 出站写入失败"; rm -rf "$gdir"; fi
     done
-
-    rm -rf "$vg_tmp_dir" 2>/dev/null || true
-
-    if [[ $created_count -gt 0 ]]; then
-        apply_changes
-        echo
-        green "============================================================"
-        green " [✓] 成功创建并上线 $created_count 个国家/地区的 OpenVPN 用户态节点池！"
-        green "============================================================"
-        for gt in "${current_created_tags[@]}"; do
-            generate_proxy_group_links "$gt"
-        done
-    else
-        yellow "未创建任何 OpenVPN 出站组"
-    fi
+    [[ $created -gt 0 ]] || { red "未创建有效节点组"; return 1; }
+    apply_changes
+    green "已创建 $created 个原生 OpenVPN 国家节点组"
 }
-
-
 
 # 修改出站时切换来源: 手动链接 / OpenRung / 免费节点池 / OpenVPN, 保留原入站端口不变
 edit_proxy_outbound_by_source() {
@@ -4837,17 +4470,13 @@ edit_proxy_outbound_by_source() {
     yellow "  1. 手动粘贴代理链接"
     yellow "  2. OpenRung 中继 (按国家码建组/自愈)"
     yellow "  3. 免费节点池 (按国家筛选, 失效自动切换)"
-    yellow "  4. OpenVPN 节点池 (Mihomo 用户态, 本地 .ovpn 文件/粘贴)"
+    yellow "  4. 原生 OpenVPN 节点池 (.ovpn 文件/目录/粘贴/Base64)"
     reading "请选择来源 [1-4, 默认1]: " src_sel
     [[ -z "$src_sel" ]] && src_sel="1"
-    if [[ "$src_sel" != "4" && -f "$gdir/is_openvpn.txt" ]]; then
-        systemctl disable --now "mihomo-${edit_tag}.service" >/dev/null 2>&1 || true
-        echo; yellow "[*] 已停止该组原 Mihomo OpenVPN 实例"
-    fi
     cleanup_old_src() {
         mkdir -p "$gdir/.old_src" 2>/dev/null || true
         local _cf
-        for _cf in is_openvpn.txt mihomo_port.txt freevpn_api.txt freevpn_token.txt relays.txt active_idx.txt check_ts.txt; do
+        for _cf in freevpn_api.txt freevpn_token.txt relays.txt active_idx.txt check_ts.txt; do
             [[ -e "$gdir/$_cf" ]] && mv -f "$gdir/$_cf" "$gdir/.old_src/" 2>/dev/null || true
         done
     }
@@ -4933,85 +4562,43 @@ edit_proxy_outbound_by_source() {
         echo "$out_json" > "$gdir/outbound.json"
         ;;
     4)
+        local tmp_dir; tmp_dir=$(mktemp -d) || return 1
+        trap 'rm -rf "$tmp_dir"' RETURN
         echo "  1. 本地 .ovpn 文件/目录"
-        echo "  2. 粘贴 .ovpn 内容或 Base64 (Ctrl+D 结束)"
-        reading "请选择 [1-2, 默认1]: " ov_mode
-        [[ -z "$ov_mode" ]] && ov_mode="1"
-        reading "请输入国家码 (如 JP/KR/US, 默认CUSTOM): " occ4
-        occ4=$(echo "$occ4" | tr 'a-z' 'A-Z' | tr -d ' \r\n'); [[ -z "$occ4" ]] && occ4="CUSTOM"
-        local parsed_yaml="" idx=4
-        if [[ "$ov_mode" == "2" ]]; then
-            yellow "请粘贴 .ovpn 内容或 Base64:"
-            local raw4; raw4=$(cat)
-            echo "$raw4" | tr -d '\r\n ' | base64 -d >/tmp/ovpn_dec4.txt 2>/dev/null && grep -q "remote " /tmp/ovpn_dec4.txt && raw4=$(cat /tmp/ovpn_dec4.txt)
-            : > /tmp/ovpn_dec4.txt
-            parsed_yaml=$(parse_single_ovpn_to_yaml "$raw4" "ovpn-${occ4}-01" 2>/dev/null)
+        echo "  2. 粘贴 .ovpn 内容或 Base64"
+        reading "请选择 [1-2, 默认1]: " ov_mode; ov_mode="${ov_mode:-1}"
+        reading "国家代码 [CUSTOM]: " occ4; occ4="${occ4^^}"; occ4="${occ4:-CUSTOM}"
+        local -a ovpn_files=() node_objs=() node_tags=() pnames=()
+        if [[ "$ov_mode" == 2 ]]; then
+            echo "粘贴配置或 Base64 后按 Ctrl+D："
+            local raw; raw=$(cat)
+            if [[ "$raw" != *remote* ]]; then raw=$(printf '%s' "$raw" | tr -d '\r\n ' | base64 -d 2>/dev/null) || return 1; fi
+            printf '%s' "$raw" > "$tmp_dir/input.ovpn"; ovpn_files+=("$tmp_dir/input.ovpn")
         else
-            reading "请输入 .ovpn 文件或目录绝对路径: " opath
-            if [[ -d "$opath" ]]; then
-                for f4 in "$opath"/*.ovpn; do
-                    [[ -f "$f4" ]] || continue
-                    parsed_yaml+=$(parse_single_ovpn_to_yaml "$f4" "ovpn-${occ4}-$(printf '%02d' $idx)" 2>/dev/null)
-                    ((idx++))
-                done
-            elif [[ -f "$opath" ]]; then
-                parsed_yaml=$(parse_single_ovpn_to_yaml "$opath" "ovpn-${occ4}-01" 2>/dev/null)
-            else
-                red "[!] 路径不存在: $opath"; return 1
-            fi
+            reading "请输入 .ovpn 文件或目录路径: " opath
+            if [[ -d "$opath" ]]; then shopt -s nullglob; ovpn_files=("$opath"/*.ovpn); shopt -u nullglob
+            elif [[ -f "$opath" ]]; then ovpn_files+=("$opath"); else red "路径不存在"; return 1; fi
         fi
-        [[ -z "$parsed_yaml" ]] && { red "[!] OpenVPN 配置解析失败"; return 1; }
-        local -a pnames=()
-        mapfile -t pnames < <(printf '%s\n' "$parsed_yaml" | grep 'name: "' | sed 's/.*name: "\([^"]*\)".*/\1/')
-        [[ ${#pnames[@]} -eq 0 ]] && { red "[!] 未提取到 OpenVPN 节点名"; return 1; }
-    ensure_mihomo_installed || { red "[!] Mihomo 安装失败"; return 1; }
-        local socks_p
-        socks_p=$(cat "$gdir/mihomo_port.txt" 2>/dev/null || echo "0")
-        [[ "$socks_p" =~ ^[0-9]+$ && "$socks_p" -gt 0 ]] || socks_p=$(get_free_port)
-        systemctl disable --now "mihomo-${edit_tag}.service" >/dev/null 2>&1 || true
-        local mwd="/etc/s-box/mihomo_${edit_tag}"; mkdir -p "$mwd"
-        {
-            echo "mixed-port: ${socks_p}"; echo "allow-lan: false"; echo "bind-address: \"127.0.0.1\""
-            echo "mode: rule"; echo "log-level: info"; echo "ipv6: false"; echo ""; echo "proxies:"
-            printf '%s\n' "$parsed_yaml"; echo ""; echo "proxy-groups:"
-            echo "  - name: \"ovpn-${occ4}-fallback\""; echo "    type: fallback"
-            echo "    url: https://www.gstatic.com/generate_204"; echo "    interval: 300"; echo "    proxies:"
-            local pn4; for pn4 in "${pnames[@]}"; do echo "      - \"${pn4}\""; done
-            echo ""; echo "rules:"; echo "  - MATCH,ovpn-${occ4}-fallback"
-        } > "$mwd/config.yaml"
-        cat > "/etc/systemd/system/mihomo-${edit_tag}.service" <<SVC_EOF
-[Unit]
-Description=Mihomo Userspace OpenVPN Pool [${occ4}] (${edit_tag})
-After=network.target
-[Service]
-Type=simple
-User=root
-ExecStart=/usr/local/bin/mihomo -d ${mwd}
-Restart=always
-RestartSec=3s
-LimitNOFILE=65535
-[Install]
-WantedBy=multi-user.target
-SVC_EOF
-        systemctl daemon-reload
-        systemctl enable --now "mihomo-${edit_tag}.service" >/dev/null 2>&1
-        sleep 2
-        systemctl is-active --quiet "mihomo-${edit_tag}.service" || { red "[!] Mihomo 实例启动失败, 保留原出站不变"; return 1; }
+        local i=0 parsed tag
+        for f4 in "${ovpn_files[@]}"; do
+            ((i+=1)); tag="ovpn-${occ4,,}-$(printf '%02d' "$i")"
+            parsed=$(parse_single_ovpn_to_json "$f4" "$tag") || continue
+            node_objs+=("$parsed"); node_tags+=("$tag")
+        done
+        [[ ${#node_objs[@]} -gt 0 ]] || { red "未解析到有效 OpenVPN 节点"; return 1; }
+        local ov_members="$tmp_dir/members.json"
+        printf '%s\n' "${node_objs[@]}" | jq -s . > "$ov_members"
+        mapfile -t pnames < <(printf '%s\n' "${node_tags[@]}")
+        local pool="${edit_tag}-out-urltest"
+        jq -n --arg tag "${edit_tag}-out" --arg pool "$pool" --argjson tags "$(printf '%s\n' "${node_tags[@]}" | jq -R . | jq -s .)" --slurpfile nodes "$ov_members" \
+          '{type:"selector",tag:$tag,outbounds:([$pool]+$tags),default:$pool,_members:($nodes[0]+[{type:"urltest",tag:$pool,outbounds:$tags,url:"https://www.gstatic.com/generate_204",interval:"5m",tolerance:50}])}' > "$tmp_dir/group.json"
         cleanup_old_src
-        echo "OpenVPN-${occ4}" > "$gdir/remark.txt"
-        echo "openvpn-${occ4}" > "$gdir/raw_url.txt"
-        echo "$occ4" > "$gdir/country.txt"
-        echo "$socks_p" > "$gdir/mihomo_port.txt"
+        cp "$tmp_dir/group.json" "$gdir/outbound.json"
+        cp "$ov_members" "$gdir/ovpn_nodes.json"
+        printf '%s\n' "${ovpn_files[@]}" > "$gdir/ovpn_sources.txt"
         echo "true" > "$gdir/is_openvpn.txt"
-        cat > "$gdir/outbound.json" <<OB_EOF
-{
-  "type": "socks",
-  "tag": "${edit_tag}-out",
-  "server": "127.0.0.1",
-  "server_port": ${socks_p},
-  "version": "5"
-}
-OB_EOF
+        echo "OpenVPN-${occ4}" > "$gdir/remark.txt"
+        echo "$occ4" > "$gdir/country.txt"
         ;;
     *)
         red "[!] 无效来源选项"; return 1 ;;
@@ -5095,7 +4682,7 @@ proxy_egress_menu() {
         blue   "  5. 重新同步代理配置"
         cyan   "  6. 一键添加 OpenRung 中继 (自动抓取/按国家建组/自愈)"
         green  "  7. 一键添加免费节点池 (按国家分类, 失效自动切换)"
-        cyan   "  8. 添加 OpenVPN 出站节点池 (Mihomo 用户态免TUN, 多节点容灾切换)"
+        cyan   "  8. 添加原生 OpenVPN 出站节点池 (VPN Gate/导入/粘贴, sing-box selector+urltest 容灾)"
         echo "------------------------------------------------------------"
         red    "  0. 返回主菜单"
         echo "============================================================"
@@ -5136,10 +4723,6 @@ proxy_egress_menu() {
                     if [[ "$del_tag" == "__invalid__" ]]; then
                         :
                     elif proxy_group_exists "$del_tag" || [[ -d "${PROXY_GROUPS_DIR}/$del_tag" ]] || grep -qx "$del_tag" "$PROXY_GROUPS_DIR/groups.txt" 2>/dev/null; then
-                        systemctl disable --now "mihomo-${del_tag}.service" >/dev/null 2>&1 || true
-                        rm -f "/etc/systemd/system/mihomo-${del_tag}.service"
-                        rm -rf "/etc/s-box/mihomo_${del_tag}"
-                        systemctl daemon-reload >/dev/null 2>&1 || true
                         rm -rf "${PROXY_GROUPS_DIR:?}/$del_tag"
                         sed -i "/^${del_tag}$/d" "$PROXY_GROUPS_DIR/groups.txt"
                         local tmp_j=$(mktemp)
@@ -5234,9 +4817,7 @@ psiphon_switch_auto() {
     echo
     yellow "[*] 正在切换 Psiphon 为智能自动选择 (AUTO 优选)..."
     echo "AUTO" > "$WORKDIR/psiphon_main_region.txt"
-    stop_main_psiphon
-    rm -f "$WORKDIR/psiphon-data/remote_server_list" 2>/dev/null || true
-    start_main_psiphon
+    echo "true" > "$WORKDIR/psiphon_main_enabled.txt"
     apply_main_node_outbound
     apply_changes
     green "[✓] 已切换为智能自动选择！正在获取新出口 IP..."
@@ -5253,9 +4834,7 @@ psiphon_switch_manual() {
     [[ -z "$target_cc" ]] && { red "[!] 国家代码不能为空"; return 1; }
 
     echo "$target_cc" > "$WORKDIR/psiphon_main_region.txt"
-    stop_main_psiphon
-    rm -f "$WORKDIR/psiphon-data/remote_server_list" 2>/dev/null || true
-    start_main_psiphon
+    echo "true" > "$WORKDIR/psiphon_main_enabled.txt"
     apply_main_node_outbound
     apply_changes
     green "[✓] 已切换出口国家为 [$target_cc - $(get_country_name "$target_cc")]！"
@@ -5513,12 +5092,9 @@ psiphon_view_log() {
 
 psiphon_restart() {
     echo
-    yellow "[*] 正在深度重启与自愈 Psiphon 主进程..."
-    local cur_reg=$(cat "$WORKDIR/psiphon_main_region.txt" 2>/dev/null || echo "AUTO")
-    stop_main_psiphon
-    rm -rf "$WORKDIR/psiphon-data/${cur_reg:-AUTO}" 2>/dev/null || true
-    start_main_psiphon
-    green "[✓] Psiphon 主进程已重启并载入种子服务器！"
+    yellow "[*] 正在重载原生 Psiphon 出站配置..."
+    apply_main_node_outbound && apply_changes
+    green "[✓] 原生 Psiphon 配置已重载"
     psiphon_check_current_ip
 }
 
@@ -6570,16 +6146,6 @@ run_cron_check() {
     openrung_health_check
     freevpn_health_check
 
-    # Mihomo 用户态 OpenVPN 节点池进程守护
-    for _m_svc in /etc/systemd/system/mihomo-proxy-*.service; do
-        [[ -f "$_m_svc" ]] || continue
-        local _ms_name
-        _ms_name=$(basename "$_m_svc" .service)
-        if ! systemctl is-active --quiet "$_ms_name"; then
-            systemctl restart "$_ms_name"
-            echo "$(date '+%Y-%m-%d %H:%M:%S') - [自愈守护] Mihomo OpenVPN 实例 $_ms_name 未运行，已自动拉起！" >> "$log_file"
-        fi
-    done
 }
 
 # ==================== 8. TCP / UDP / BBR 网络深度调优模块 ====================
@@ -6980,6 +6546,7 @@ EOF_SB
 
 # ==================== 主菜单 ====================
 menu() {
+    migrate_legacy_mihomo
     ensure_alpine_compatibility
     auto_migrate_legacy_nodes
     create_sb_tool
@@ -7166,7 +6733,7 @@ menu() {
                         rm -f /etc/systemd/system/psiphon-main.service /etc/systemd/system/psiphon-instance@.service /etc/systemd/system/psiphon-cfon@.service
                         systemctl daemon-reload 2>/dev/null || true
                     fi
-                    pkill -9 -f "psiphon-tunnel-core" 2>/dev/null || true
+# 终止旧的 Psiphon 外部进程只在卸载时清理残留；不影响原生 Psiphon 实例元数据。
                     pkill -9 -f "warp-plus" 2>/dev/null || true
                     rm -rf /etc/s-box /usr/local/bin/cloudflared /usr/local/bin/sb /usr/local/bin/t
                     crontab -l 2>/dev/null | grep -v "sb cron" | crontab - 2>/dev/null || true

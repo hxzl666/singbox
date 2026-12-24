@@ -88,17 +88,26 @@ service_stop sing-box
 service_stop argo-tunnel
 service_disable sing-box
 service_disable argo-tunnel
+# Legacy external-service cleanup; this removes only runtime artifacts, not node metadata or .ovpn sources.
+for legacy_svc in /etc/systemd/system/mihomo-*.service; do
+    [[ -f "$legacy_svc" ]] || continue
+    legacy_name=$(basename "$legacy_svc" .service)
+    systemctl disable --now "$legacy_name" 2>/dev/null || true
+    rm -f "$legacy_svc"
+done
 systemctl disable --now 'psiphon-main' 2>/dev/null || true
 systemctl disable --now 'psiphon-instance@*' 2>/dev/null || true
 systemctl disable --now 'psiphon-cfon@*' 2>/dev/null || true
 systemctl disable --now 'openvpn-main' 2>/dev/null || true
 systemctl disable --now 'openvpn-instance@*' 2>/dev/null || true
-pkill -9 -f "psiphon-tunnel-core" 2>/dev/null || true
 pkill -9 -f "openvpn.*configs/" 2>/dev/null || true
 pkill -9 -f "warp-plus" 2>/dev/null || true
 
 # 2. 清理服务定义文件
 log_info "正在清理服务定义文件..."
+for legacy_svc in /etc/systemd/system/mihomo-*.service; do rm -f "$legacy_svc"; done
+rm -f /usr/local/bin/mihomo
+for legacy_dir in /etc/s-box/mihomo_*; do rm -rf "$legacy_dir"; done
 if $IS_OPENRC; then
     rm -f /etc/init.d/sing-box /etc/init.d/argo-tunnel
 elif $IS_DIRECT; then
