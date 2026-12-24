@@ -6877,7 +6877,7 @@ start_argo() {
     if [[ -n "$ARGO_AUTH" ]]; then
         if [[ $ARGO_AUTH =~ ^[A-Z0-9a-z=]{120,250}$ ]]; then
             # Token格式 (与甬哥一致，不添加额外参数)
-            args="tunnel --no-autoupdate run --token ${ARGO_AUTH}"
+            args="tunnel run --token ${ARGO_AUTH}"
         elif [[ $ARGO_AUTH =~ TunnelSecret ]]; then
             # JSON格式
             echo "$ARGO_AUTH" > tunnel.json
@@ -6898,7 +6898,7 @@ EOF
     else
         # 临时隧道 - 与甬哥一致: 不指定 --protocol http2，让 cloudflared 自行选择最佳协议
         rm -rf boot.log
-        args="tunnel --url http://localhost:$VMESS_PORT --no-autoupdate --logfile boot.log --loglevel info"
+        args="tunnel --url http://localhost:$VMESS_PORT --logfile boot.log --loglevel info"
     fi
     
     # 启动cloudflared，保存日志

@@ -2,7 +2,9 @@
 
 一款轻量、极速且高度模块化的 **Sing-box** 多协议节点与多出口路由管理脚本。支持 **6 大主流协议**、**Cloudflare Argo 隧道穿透**、**WARP 智能分流/全局出站**、**Psiphon 赛风 28 国多出口独立副节点组** 以及 **自定义外部代理出站中转**。
 
-> **统一核心（singbox-rust v0.4.1）**：全部出站均依赖 [hxzl666/singbox-rust](https://github.com/hxzl666/singbox-rust) v0.4.1 的 `sing-box` 核心发行包（含原生 `psiphon` 赛风出站与原生 `openvpn` 出站），不再下载原版 sing-box、外部赛风二进制或 Mihomo 内核。OpenVPN 节点池、赛风副节点组、主节点及其余直连/中转出站统一由同一 singbox-rust 0.4.1 核心承载。
+> **统一核心（singbox-rust v0.4.2）**：全部出站均依赖 [hxzl666/singbox-rust](https://github.com/hxzl666/singbox-rust) v0.4.2 的 `sing-box` 核心发行包（含原生 `psiphon` 赛风出站与原生 `openvpn` 出站），不再下载原版 sing-box、外部赛风二进制或 Mihomo 内核。OpenVPN 节点池、赛风副节点组、主节点及其余直连/中转出站统一由同一 singbox-rust 0.4.2 核心承载。
+>
+> **Argo 隧道（cloudflared-rust v0.1.1）**：Cloudflare Argo 隧道穿透改用自研 [hxzl666/cloudflared-rust](https://github.com/hxzl666/cloudflared-rust) v0.1.1 发行包，不再下载 Cloudflare 官方 Go 版 `cloudflared`；脚本按架构（x86_64/aarch64/armv7/arm）拉取 musl 静态包并解压为 `/usr/local/bin/cloudflared`，版本不一致时自动更新。
 
 ---
 
@@ -33,7 +35,7 @@
 - **自定义外部代理副节点组**：支持导入外部代理节点（VLESS / VLESS-Reality / VMess / Trojan / Shadowsocks / Hysteria2 / TUIC），自动配置专属本地入站中转。VLESS-Reality 链接自动解析 Reality 公钥 / short_id / SNI / flow，可直接导入 OpenRung 等中继节点。
 - **OpenRung 中继一键接入 + 自愈**：自动抓取 OpenRung Broker 最新中继列表并按国家分类建组（每个国家独立节点组，自动保存该国全部备用中继）；每分钟自动探测各中继出口 IP，失效自动切换同国备用中继并重建配置，全程轻量探测（严格超时 + 用完即杀 + 自动清理缓存，绝不占用服务器资源）。
 - **免费节点池一键接入 + 自愈**：支持自由部署的免费节点池订阅（如 Cloudflare Workers 拉取/筛选举的免费节点，按国家重命名后分发）一键接入，交互式输入订阅地址与密钥（脚本不内置任何地址，源码公开安全）；订阅节点自动按国家/地区分类建组，每分钟自动探测出口，失效自动切换组内下一个节点并重建配置，全程轻量探测。
-- **OpenVPN 节点池（singbox-rust 0.4.1 原生用户态免 TUN / 自动国家分类与指定）**：由 singbox-rust 0.4.1 原生 `openvpn` 出站直接承载（TCP/UDP 传输、客户端证书、AES-CBC+HMAC-SHA1 数据通道、TAP/DHCP 地址协商），脚本将 `.ovpn` 解析为原生出站 JSON 并以 `urltest` 节点池自动选优，上游由同一核心提供本地多协议入站（Hysteria2 / TUIC / VLESS-Reality 等），无需 `tun0` 虚拟网卡、不再启动 Mihomo 用户态进程；支持一键批量抓取 VPN Gate 免费真实家宽节点并**自动按国家（JP/KR/US/VN等）归类筛选与指定部署**、支持输入国家代码或序号多选/范围/全部一键建组、支持导入本地 `.ovpn` 单文件或多节点目录并指定国家标签、手动粘贴配置/Base64；每个国家独立节点池出站组，旧 Mihomo 服务单元仅在迁移/删除时清理。
+- **OpenVPN 节点池（singbox-rust 0.4.2 原生用户态免 TUN / 自动国家分类与指定）**：由 singbox-rust 0.4.2 原生 `openvpn` 出站直接承载（TCP/UDP 传输、客户端证书、AES-CBC+HMAC-SHA1 数据通道、TAP/DHCP 地址协商），脚本将 `.ovpn` 解析为原生出站 JSON 并以 `urltest` 节点池自动选优，上游由同一核心提供本地多协议入站（Hysteria2 / TUIC / VLESS-Reality 等），无需 `tun0` 虚拟网卡、不再启动 Mihomo 用户态进程；支持一键批量抓取 VPN Gate 免费真实家宽节点并**自动按国家（JP/KR/US/VN等）归类筛选与指定部署**、支持输入国家代码或序号多选/范围/全部一键建组、支持导入本地 `.ovpn` 单文件或多节点目录并指定国家标签、手动粘贴配置/Base64；每个国家独立节点池出站组，旧 Mihomo 服务单元仅在迁移/删除时清理。
 
 ### 4. Cloudflare Argo 隧道穿透
 - 自动部署并管理 Cloudflare Argo 临时隧道，无需自有域名与公网开放端口，即可实现全球 CDN 加速与流量穿透。

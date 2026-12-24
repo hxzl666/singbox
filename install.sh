@@ -212,7 +212,7 @@ service_start() {
                         [[ -f /etc/s-box/argo.conf ]] && source /etc/s-box/argo.conf
                         _am="${ARGO_MODE:-temp}"; _at="${ARGO_TOKEN}"; _ap="${ARGO_PORT:-8401}"
                         if [[ "$_am" == "token" && -n "$_at" ]]; then
-                            echo "tunnel --no-autoupdate run --token $_at"
+                            echo "tunnel run --token $_at"
                         else
                             echo "tunnel --url http://127.0.0.1:${_ap}"
                         fi
@@ -242,7 +242,7 @@ service_start() {
                     [[ -f /etc/s-box/argo.conf ]] && source /etc/s-box/argo.conf
                     _am="${ARGO_MODE:-temp}"; _at="${ARGO_TOKEN}"; _ap="${ARGO_PORT:-8401}"
                     if [[ "$_am" == "token" && -n "$_at" ]]; then
-                        echo "tunnel --no-autoupdate run --token $_at"
+                        echo "tunnel run --token $_at"
                     else
                         echo "tunnel --url http://127.0.0.1:${_ap}"
                     fi
@@ -379,7 +379,7 @@ download_singbox_core() {
     mkdir -p "$WORKDIR"
     ensure_alpine_compatibility
 
-    local sb_ver="0.4.1"
+    local sb_ver="0.4.2"
     local rust_arch
     case "$arch" in amd64) rust_arch="x86_64-unknown-linux-musl";; arm64) rust_arch="aarch64-unknown-linux-musl";; armv7) rust_arch="armv7-unknown-linux-musleabihf";; arm) rust_arch="arm-unknown-linux-musleabi";; *) rust_arch="x86_64-unknown-linux-musl";; esac
     local need_download=0
@@ -445,29 +445,50 @@ download_singbox_core() {
 }
 
 download_cloudflared_core() {
+    local cf_ver="0.1.1"
     local arch=$(detect_arch)
-    local cf_arch="$arch"
-    [[ "$arch" == "armv7" ]] && cf_arch="arm"
+    local cf_arch
+    case "$arch" in amd64) cf_arch="x86_64-unknown-linux-musl";; arm64) cf_arch="aarch64-unknown-linux-musl";; armv7) cf_arch="armv7-unknown-linux-musleabihf";; arm) cf_arch="arm-unknown-linux-musleabi";; *) cf_arch="x86_64-unknown-linux-musl";; esac
     mkdir -p /usr/local/bin
     ensure_alpine_compatibility
-    if [[ ! -x "/usr/local/bin/cloudflared" ]] || ! /usr/local/bin/cloudflared version >/dev/null 2>&1; then
-        yellow "[*] 正在下载 Cloudflared 核心 (Linux-${cf_arch})..."
+    local _cf_cur=""
+    if [[ -x "/usr/local/bin/cloudflared" ]]; then
+        _cf_cur=$(/usr/local/bin/cloudflared version 2>/dev/null | head -n1 | awk '{print $3}' | sed 's/^v//')
+    fi
+    if [[ "$_cf_cur" != "$cf_ver" ]]; then
+        yellow "[*] 正在下载 Cloudflared Rust 核心 v${cf_ver} (Linux-${cf_arch})..."
         local cf_urls=(
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${cf_arch}"
-            "https://ghproxy.net/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${cf_arch}"
+            "https://github.com/hxzl666/cloudflared-rust/releases/download/v${cf_ver}/cloudflared-rust-v${cf_ver}-${cf_arch}.tar.gz"
+            "https://ghproxy.net/https://github.com/hxzl666/cloudflared-rust/releases/download/v${cf_ver}/cloudflared-rust-v${cf_ver}-${cf_arch}.tar.gz"
         )
+        local _cf_tmp="/tmp/cf_bin_tmp"
+        mkdir -p "$_cf_tmp"
+        local _cf_ok=0
         for url in "${cf_urls[@]}"; do
             echo -e "${blue}--> 尝试下载源: ${url}${re}"
-            if curl -# -fSL --connect-timeout 10 --max-time 120 "$url" -o "/usr/local/bin/cloudflared"; then
-                chmod +x "/usr/local/bin/cloudflared"
-                green "[+] Cloudflared 核心安装完成: /usr/local/bin/cloudflared"
-                break
+            if curl -# -fSL --connect-timeout 10 --max-time 120 "$url" -o "$_cf_tmp/cf_pkg.tgz"; then
+                tar -xzf "$_cf_tmp/cf_pkg.tgz" -C "$_cf_tmp" 2>/dev/null
+                local _cf_bin
+                _cf_bin=$(find "$_cf_tmp" -type f -name "cloudflared-rust" | head -n 1)
+                if [[ -n "$_cf_bin" && -f "$_cf_bin" ]]; then
+                    cp -f "$_cf_bin" "/usr/local/bin/cloudflared"
+                    chmod +x "/usr/local/bin/cloudflared"
+                    _cf_ok=1
+                    green "[+] Cloudflared Rust 核心安装完成: /usr/local/bin/cloudflared ($( /usr/local/bin/cloudflared version 2>/dev/null | head -n1))"
+                    break
+                fi
             else
                 yellow "[!] 当前源下载失败，尝试备用源..."
             fi
         done
+        find "$_cf_tmp" -type f -delete 2>/dev/null || true
+        rmdir "$_cf_tmp" 2>/dev/null || true
+        if [[ "$_cf_ok" != "1" ]]; then
+            red "[!] Cloudflared Rust 核心下载失败"
+            return 1
+        fi
     else
-        green "[+] Cloudflared 核心已就绪"
+        green "[+] Cloudflared Rust 核心已就绪 (v${cf_ver})"
     fi
 }
 
@@ -4213,10 +4234,10 @@ generate_proxy_group_links() {
 
 
 
-# ==================== OpenVPN 出站模块 (singbox-rust 0.4.1 原生) (纯 Bash 零 Python 依赖版) ====================
+# ==================== OpenVPN 出站模块 (singbox-rust 0.4.2 原生) (纯 Bash 零 Python 依赖版) ====================
 
 ensure_mihomo_installed() {
-    # [singbox-rust 0.4.1] OpenVPN is a native outbound; kept for compat, just ensure core
+    # [singbox-rust 0.4.2] OpenVPN is a native outbound; kept for compat, just ensure core
     download_singbox_core >/dev/null 2>&1 || true
     [[ -x "$WORKDIR/sing-box" ]]
 }
@@ -4227,7 +4248,7 @@ ensure_mihomo_installed() {
 
 
 
-# [singbox-rust 0.4.1] Build a native openvpn outbound JSON from a .ovpn source (file path or text)
+# [singbox-rust 0.4.2] Build a native openvpn outbound JSON from a .ovpn source (file path or text)
 build_native_openvpn_outbound() {
     local ovpn_source="$1"
     local node_tag="$2"
@@ -4264,7 +4285,7 @@ build_native_openvpn_outbound() {
     '
 }
 
-# [singbox-rust 0.4.1] Assemble members JSONL into a urltest pool outbound.json
+# [singbox-rust 0.4.2] Assemble members JSONL into a urltest pool outbound.json
 build_openvpn_pool_outbound() {
     local members_file="$1" group_tag="$2" out_tag="$3"
     [[ -s "$members_file" ]] || return 1
@@ -4278,7 +4299,7 @@ add_openvpn_egress_group() {
     init_proxy_groups_dir
     echo
     green "============================================================"
-    green "  添加 OpenVPN 出站节点池 (singbox-rust 0.4.1 原生用户态免 TUN)"
+    green "  添加 OpenVPN 出站节点池 (singbox-rust 0.4.2 原生用户态免 TUN)"
     green "============================================================"
     yellow "  特性: 纯用户态运行，无需 tun 虚拟网卡，完全不影响宿主机网络与 SSH"
     yellow "        纯 Bash 脚本驱动，零 Python 依赖，适合任意小内存低配服务器"
@@ -4646,7 +4667,7 @@ edit_proxy_outbound_by_source() {
     [[ -z "$src_sel" ]] && src_sel="1"
     if [[ "$src_sel" != "4" && -f "$gdir/is_openvpn.txt" ]]; then
         systemctl disable --now "mihomo-${edit_tag}.service" >/dev/null 2>&1 || true
-        echo; yellow "[*] 已停止并清理该组旧 Mihomo OpenVPN 实例 (现走 singbox-rust 0.4.1 原生)"
+        echo; yellow "[*] 已停止并清理该组旧 Mihomo OpenVPN 实例 (现走 singbox-rust 0.4.2 原生)"
     fi
     cleanup_old_src() {
         mkdir -p "$gdir/.old_src" 2>/dev/null || true
@@ -4861,7 +4882,7 @@ proxy_egress_menu() {
         blue   "  5. 重新同步代理配置"
         cyan   "  6. 一键添加 OpenRung 中继 (自动抓取/按国家建组/自愈)"
         green  "  7. 一键添加免费节点池 (按国家分类, 失效自动切换)"
-        cyan   "  8. 添加 OpenVPN 出站节点池 (singbox-rust 0.4.1 原生用户态免TUN, 多节点容灾切换)"
+        cyan   "  8. 添加 OpenVPN 出站节点池 (singbox-rust 0.4.2 原生用户态免TUN, 多节点容灾切换)"
         echo "------------------------------------------------------------"
         red    "  0. 返回主菜单"
         echo "============================================================"
@@ -6336,11 +6357,11 @@ run_cron_check() {
     openrung_health_check
     freevpn_health_check
 
-    # [singbox-rust 0.4.1] OpenVPN 已原生出站, 不再守护旧 Mihomo 进程; 仅清理残留旧服务单元
+    # [singbox-rust 0.4.2] OpenVPN 已原生出站, 不再守护旧 Mihomo 进程; 仅清理残留旧服务单元
     for _m_svc in /etc/systemd/system/mihomo-proxy-*.service; do
         [[ -f "$_m_svc" ]] || continue
         systemctl disable --now "$(basename "$_m_svc" .service)" >/dev/null 2>&1 || true
-        echo "$(date '+%Y-%m-%d %H:%M:%S') - [自愈守护] 已清理旧 Mihomo OpenVPN 服务单元 $_m_svc (现走 singbox-rust 0.4.1 原生出站)" >> "$log_file"
+        echo "$(date '+%Y-%m-%d %H:%M:%S') - [自愈守护] 已清理旧 Mihomo OpenVPN 服务单元 $_m_svc (现走 singbox-rust 0.4.2 原生出站)" >> "$log_file"
     done
 }
 
@@ -7092,7 +7113,7 @@ start_pre() {
     fi
     _am="${ARGO_MODE:-temp}"; _at="${ARGO_TOKEN}"; _ap="${ARGO_PORT:-8401}"
     if [ "$_am" = "token" ] && [ -n "$_at" ]; then
-        command_args="tunnel --no-autoupdate run --token $_at"
+        command_args="tunnel run --token $_at"
     else
         command_args="tunnel --url http://127.0.0.1:${_ap}"
     fi
