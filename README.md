@@ -2,7 +2,7 @@
 
 轻量的 Sing-box 多协议节点与多出口路由管理脚本，支持 Reality、Hysteria2、TUIC、AnyTLS、WARP、原生 Psiphon、原生 OpenVPN 和自定义代理出站。
 
-> 核心统一使用 [hxzl666/singbox-rust](https://github.com/hxzl666/singbox-rust) v0.4.3。OpenVPN 与 Psiphon 均由 singbox-rust 原生出站承载；不下载、不启动 Mihomo 或外部 Psiphon 客户端。
+> 核心统一使用 [hxzl666/singbox-rust](https://github.com/hxzl666/singbox-rust)，安装/更新时自动解析并跟随该仓库的最新 release，不钉死版本。更新逻辑按数值逐段比较版本，永不降级；已装版本高于最新 release 时（包括 force 更新）会保留现有核心。OpenVPN 与 Psiphon 均由 singbox-rust 原生出站承载；不下载、不启动 Mihomo 或外部 Psiphon 客户端。
 >
 > 更新核心前会在 `/etc/s-box/backups/<时间戳>/` 备份 sing-box 二进制和 `sb.json`。下载包必须与对应 release 的 `SHA256SUMS.txt` 哈希一致；校验失败不安装。新核心版本或配置校验失败时自动恢复旧二进制和配置。
 

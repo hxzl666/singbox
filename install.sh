@@ -388,22 +388,64 @@ install_system_dependencies() {
     fi
 }
 
+resolve_latest_singbox_version() {
+    local tag="" headers=""
+    tag=$(curl -fsSL --connect-timeout 10 --max-time 30 \
+        -H 'Accept: application/vnd.github+json' \
+        -H 'X-GitHub-Api-Version: 2022-11-28' \
+        https://api.github.com/repos/hxzl666/singbox-rust/releases/latest 2>/dev/null \
+        | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')
+    if [[ -z "$tag" ]]; then
+        headers=$(curl -sSI --connect-timeout 10 --max-time 30 --max-redirs 0 \
+            https://github.com/hxzl666/singbox-rust/releases/latest 2>/dev/null)
+        tag=$(printf '%s\n' "$headers" | sed -nE 's#^[Ll]ocation: https://github\.com/hxzl666/singbox-rust/releases/tag/v?([^[:space:]/]+).*#\1#p' | tail -n1 | tr -d '\r')
+    fi
+    tag=${tag#v}
+    if [[ ! "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        return 1
+    fi
+    printf '%s\n' "$tag"
+}
+
+compare_singbox_versions() {
+    awk -F. -v a="$1" -v b="$2" 'BEGIN { split(a, x, "."); split(b, y, "."); for (i=1; i<=3; i++) { if ((x[i]+0) < (y[i]+0)) { print -1; exit } if ((x[i]+0) > (y[i]+0)) { print 1; exit } } print 0 }'
+}
+
 download_singbox_core() {
     local force="$1"
     local arch=$(detect_arch)
     mkdir -p "$WORKDIR"
     ensure_alpine_compatibility
 
-    local sb_ver="0.4.3"
-    local rust_arch asset sums_url base tmp_d backup_dir staged_bin expected actual current_ver
+    local sb_ver rust_arch asset sums_url base tmp_d backup_dir staged_bin expected actual current_ver comparison
+    if ! sb_ver=$(resolve_latest_singbox_version); then
+        if [[ -x "$WORKDIR/sing-box" ]] && "$WORKDIR/sing-box" version >/dev/null 2>&1; then
+            red "[!] 无法查询 singbox-rust 最新 release；保留现有 Sing-box 核心，不下载固定旧版本。请检查网络后重试。"
+            return 0
+        fi
+        red "[!] 无法查询 singbox-rust 最新 release，且没有可用的现有 Sing-box 核心；中止安装。"
+        return 1
+    fi
+
     case "$arch" in amd64) rust_arch="x86_64-unknown-linux-musl";; arm64) rust_arch="aarch64-unknown-linux-musl";; armv7) rust_arch="armv7-unknown-linux-musleabihf";; arm) rust_arch="arm-unknown-linux-musleabi";; *) rust_arch="x86_64-unknown-linux-musl";; esac
     asset="sing-box-v${sb_ver}-${rust_arch}.tar.gz"
     local need_download=0
-    if [[ ! -x "$WORKDIR/sing-box" || "$force" == "force" ]]; then
+    if [[ ! -x "$WORKDIR/sing-box" ]]; then
         need_download=1
     else
-        current_ver=$("$WORKDIR/sing-box" version 2>/dev/null | head -n 1 | awk '{print $3}' | sed 's/^v//')
-        [[ "$current_ver" != "$sb_ver" ]] && need_download=1
+        current_ver=$("$WORKDIR/sing-box" version 2>/dev/null | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+        if [[ ! "$current_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            red "[!] 无法识别已安装 Sing-box 核心版本；为避免降级，保留现有核心不变。"
+            return 0
+        fi
+        comparison=$(compare_singbox_versions "$current_ver" "$sb_ver")
+        if [[ "$comparison" -gt 0 ]]; then
+            yellow "[*] 已安装版本 v${current_ver} 高于最新 release v${sb_ver}；为避免降级，跳过更新（force 参数不覆盖此规则）。"
+        elif [[ "$comparison" -eq 0 && "$force" != "force" ]]; then
+            green "[+] Sing-box 核心已是最新版本 v${sb_ver}"
+        else
+            need_download=1
+        fi
     fi
 
     if [[ $need_download -eq 1 ]]; then
